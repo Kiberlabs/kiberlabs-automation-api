@@ -1368,3 +1368,20 @@ def test_lead_webhook_rejects_zero_width_and_format_only_fields() -> None:
             LeadWebhookRequest(channel="whatsapp", message_id="ok-msg", sender_id=bad, text="hello")
         with pytest.raises(ValidationError):
             LeadWebhookRequest(channel="whatsapp", message_id="ok-msg", sender_id="ok-sender", text=bad)
+
+
+@pytest.mark.parametrize(
+    "bad_url",
+    [
+        "https://example.com-/",
+        "http://evil.a-/",
+        "https://a.b-/p",
+        "http://foo.local-/",
+    ],
+)
+def test_ssrf_rejects_trailing_hyphen_tld_hostnames(bad_url: str) -> None:
+    with pytest.raises(ValueError):
+        validate_public_http_url(bad_url)
+    assert validate_public_http_url("https://a.co/") == "https://a.co/"
+    assert validate_public_http_url("https://sub-1.example.com/") == "https://sub-1.example.com/"
+
