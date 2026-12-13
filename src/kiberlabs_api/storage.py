@@ -98,7 +98,6 @@ class GatewayStore:
             conn: sqlite3.Connection | None = None
             try:
                 conn = sqlite3.connect(str(self.db_path), timeout=5.0, check_same_thread=False)
-                conn.row_factory = sqlite3.Row
                 conn.execute("PRAGMA busy_timeout=5000;")
                 mode_row = conn.execute("PRAGMA journal_mode;").fetchone()
                 mode = str(mode_row[0]).lower() if mode_row else ""
@@ -129,9 +128,8 @@ class GatewayStore:
                 raise
         raise sqlite3.OperationalError("database is locked")
 
-    @contextmanager
-    def _connect(self) -> Iterator[sqlite3.Connection]:
-        """Yield this thread's persistent WAL connection inside a transaction context."""
+    def _conn(self) -> sqlite3.Connection:
+        """Return this thread's persistent WAL connection."""
         if self._closed:
             raise sqlite3.ProgrammingError("Cannot operate on a closed GatewayStore.")
         conn = getattr(self._local, "conn", None)
@@ -144,7 +142,12 @@ class GatewayStore:
                 self._conns.add(new_conn)
                 self._local.conn = new_conn
             conn = new_conn
-        with conn:
+        return conn
+
+    @contextmanager
+    def _connect(self) -> Iterator[sqlite3.Connection]:
+        """Yield this thread's persistent WAL connection inside a transaction context."""
+        with self._conn() as conn:
             yield conn
 
     def close(self) -> None:
@@ -163,7 +166,7 @@ class GatewayStore:
 
     def journal_mode(self) -> str:
         """Return active SQLite journal mode (expected: 'wal')."""
-        with self._connect() as conn:
+        with self._conn() as conn:
             row = conn.execute("PRAGMA journal_mode;").fetchone()
             return str(row[0]).lower() if row else ""
 
@@ -177,25 +180,26 @@ class GatewayStore:
     ) -> None:
         """Persist one HTTP request telemetry row to api_audit_log."""
         now_iso = datetime.now(timezone.utc).isoformat()
-        with self._connect() as conn:
+        with self._conn() as conn:
             conn.execute(
-                """
-                INSERT INTO api_audit_log (request_id, method, path, status_code, latency_ms, created_at)
-                VALUES (?, ?, ?, ?, ?, ?)
-                """,
+                "INSERT INTO api_audit_log (request_id, method, path, status_code, latency_ms, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
                 (request_id, method, path, status_code, round(latency_ms, 2), now_iso),
             )
 
     def recent_audit(self, limit: int = 20) -> list[dict[str, object]]:
         """Return the latest API audit log records ordered newest-first."""
         bounded = max(1, min(int(limit), 100))
-        with self._connect() as conn:
+        with self._conn() as conn:
             rows = conn.execute(
                 "SELECT request_id, method, path, status_code, latency_ms, created_at "
                 "FROM api_audit_log ORDER BY id DESC LIMIT ?",
                 (bounded,),
             ).fetchall()
-            return [dict(r) for r in rows]
+            return [
+                {"request_id": r[0], "method": r[1], "path": r[2], "status_code": r[3], "latency_ms": r[4], "created_at": r[5]}
+                for r in rows
+            ]
 
     def record_webhook_once(
         self,
@@ -210,12 +214,10 @@ class GatewayStore:
         """
         now_iso = datetime.now(timezone.utc).isoformat()
         try:
-            with self._connect() as conn:
+            with self._conn() as conn:
                 conn.execute(
-                    """
-                    INSERT INTO webhook_events (channel, message_id, sender_id, status, created_at)
-                    VALUES (?, ?, ?, ?, ?)
-                    """,
+                    "INSERT INTO webhook_events (channel, message_id, sender_id, status, created_at) "
+                    "VALUES (?, ?, ?, ?, ?)",
                     (channel, message_id, sender_id, status, now_iso),
                 )
             return True
@@ -224,36 +226,28 @@ class GatewayStore:
 
     def upsert_rag_chunks(self, doc_id: str, rows: list[tuple[str, str, str, str, str]]) -> int:
         """Atomically replace all indexed chunks for doc_id across both rag_chunks and FTS5."""
-        with self._connect() as conn:
+        with self._conn() as conn:
             conn.execute("BEGIN IMMEDIATE;")
             old_ids = [
-                r["chunk_id"]
-                for r in conn.execute(
-                    "SELECT chunk_id FROM rag_chunks WHERE doc_id = ?", (doc_id,)
-                ).fetchall()
+                r[0]
+                for r in conn.execute("SELECT chunk_id FROM rag_chunks WHERE doc_id = ?", (doc_id,)).fetchall()
             ]
             if old_ids:
                 for start in range(0, len(old_ids), _SQLITE_IN_BATCH_SIZE):
                     batch = old_ids[start : start + _SQLITE_IN_BATCH_SIZE]
                     placeholders = ",".join("?" for _ in batch)
-                    conn.execute(
-                        f"DELETE FROM rag_chunks_fts WHERE chunk_id IN ({placeholders})",
-                        batch,
-                    )
+                    conn.execute(f"DELETE FROM rag_chunks_fts WHERE chunk_id IN ({placeholders})", batch)
             conn.execute("DELETE FROM rag_chunks WHERE doc_id = ?", (doc_id,))
 
-            for chunk_id, title, section_ref, text, chunk_hash in rows:
-                conn.execute(
-                    """
-                    INSERT INTO rag_chunks (chunk_id, doc_id, title, section_ref, text, chunk_hash)
-                    VALUES (?, ?, ?, ?, ?, ?)
-                    """,
-                    (chunk_id, doc_id, title, section_ref, text, chunk_hash),
-                )
-                conn.execute(
-                    "INSERT INTO rag_chunks_fts (chunk_id, title, section_ref, text) VALUES (?, ?, ?, ?)",
-                    (chunk_id, title, section_ref, text),
-                )
+            conn.executemany(
+                "INSERT INTO rag_chunks (chunk_id, doc_id, title, section_ref, text, chunk_hash) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                ((cid, doc_id, title, sec, txt, chash) for cid, title, sec, txt, chash in rows),
+            )
+            conn.executemany(
+                "INSERT INTO rag_chunks_fts (chunk_id, title, section_ref, text) VALUES (?, ?, ?, ?)",
+                ((cid, title, sec, txt) for cid, title, sec, txt, _ in rows),
+            )
         return len(rows)
 
     def search_rag_fts(self, fts_expr: str, top_k: int = 3) -> list[dict[str, object]]:
@@ -261,16 +255,11 @@ class GatewayStore:
         if not fts_expr or not fts_expr.strip():
             return []
         bounded_k = max(1, min(int(top_k), 250))
-        with self._connect() as conn:
+        with self._conn() as conn:
             rows = conn.execute(
                 """
                 SELECT
-                    c.chunk_id,
-                    c.doc_id,
-                    c.title,
-                    c.section_ref,
-                    c.text,
-                    c.chunk_hash,
+                    c.chunk_id, c.doc_id, c.title, c.section_ref, c.text, c.chunk_hash,
                     bm25(rag_chunks_fts, 1.0, 2.0, 1.0) AS raw_bm25
                 FROM rag_chunks_fts
                 JOIN rag_chunks c ON c.chunk_id = rag_chunks_fts.chunk_id
@@ -280,4 +269,7 @@ class GatewayStore:
                 """,
                 (fts_expr, bounded_k),
             ).fetchall()
-            return [dict(r) for r in rows]
+            return [
+                {"chunk_id": r[0], "doc_id": r[1], "title": r[2], "section_ref": r[3], "text": r[4], "chunk_hash": r[5], "raw_bm25": r[6]}
+                for r in rows
+            ]

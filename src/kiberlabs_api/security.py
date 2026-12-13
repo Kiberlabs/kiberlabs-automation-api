@@ -8,6 +8,7 @@ import re
 import threading
 import time
 from collections import deque
+from functools import lru_cache
 from urllib.parse import urlsplit
 
 _CGNAT_NET = ipaddress.ip_network("100.64.0.0/10")
@@ -26,6 +27,8 @@ _INTERNAL_HOSTS = frozenset(
 _INTERNAL_SUFFIXES = (".local", ".internal", ".localhost", ".localdomain", ".lan", ".home.arpa", ".corp", ".intranet")
 _IPV4_PART_RE = re.compile(r"^(?:0[xX][0-9a-fA-F]+|0[0-7]*|[1-9][0-9]*)$")
 _DNS_LABEL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
+_BAD_URL_CHARS_RE = re.compile(r"[\s\\\x00-\x1f\x7f]")
+_PUBLIC_ASCII_HOST_RE = re.compile(r"^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z][a-z0-9-]{0,61}[a-z0-9]?$")
 
 
 def _parse_ip_literal(host: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
@@ -88,16 +91,9 @@ def _is_blocked_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
     return False
 
 
-def validate_public_http_url(url: str) -> str:
-    """Enforce SSRF boundaries by allowing only public HTTP(S) hostnames and IP addresses.
-
-    Rejects non-HTTP schemes, control chars, whitespace, backslashes, invalid ports,
-    embedded credentials, localhost, internal suffixes, obfuscated IPv4 literals,
-    malformed DNS labels/numeric TLDs, CGNAT, and wrapped/non-public IPv6 addresses.
-    """
-    if not isinstance(url, str) or not url or len(url) > 2048:
-        raise ValueError(f"Invalid HTTP(S) URL: {url!r}")
-    if "\\" in url or any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in url):
+@lru_cache(maxsize=512)
+def _validate_public_http_url_impl(url: str) -> str:
+    if not url or len(url) > 2048 or _BAD_URL_CHARS_RE.search(url) is not None:
         raise ValueError(f"Invalid HTTP(S) URL: {url!r}")
 
     parsed = urlsplit(url)
@@ -118,6 +114,8 @@ def validate_public_http_url(url: str) -> str:
         host = host[:-1]
     if not host or "%" in host or host in _INTERNAL_HOSTS or any(host.endswith(sfx) for sfx in _INTERNAL_SUFFIXES):
         raise ValueError(f"Blocked internal hostname: {host!r}")
+    if len(host) <= 253 and _PUBLIC_ASCII_HOST_RE.match(host) is not None:
+        return url
 
     ip = _parse_ip_literal(host)
     if ip is not None:
@@ -126,14 +124,21 @@ def validate_public_http_url(url: str) -> str:
         return url
 
     labels = host.split(".")
-    if (
-        len(host) > 253
-        or len(labels) < 2
-        or labels[-1].isdigit()
-        or not all(_DNS_LABEL_RE.match(lbl) for lbl in labels)
-    ):
+    if len(host) > 253 or len(labels) < 2 or labels[-1].isdigit() or not all(_DNS_LABEL_RE.match(lbl) for lbl in labels):
         raise ValueError(f"Invalid public hostname: {host!r}")
     return url
+
+
+def validate_public_http_url(url: str) -> str:
+    """Enforce SSRF boundaries by allowing only public HTTP(S) hostnames and IP addresses.
+
+    Rejects non-HTTP schemes, control chars, whitespace, backslashes, invalid ports,
+    embedded credentials, localhost, internal suffixes, obfuscated IPv4 literals,
+    malformed DNS labels/numeric TLDs, CGNAT, and wrapped/non-public IPv6 addresses.
+    """
+    if not isinstance(url, str):
+        raise ValueError(f"Invalid HTTP(S) URL: {url!r}")
+    return _validate_public_http_url_impl(url)
 
 
 def verify_api_key(candidate: str | None, valid_keys: tuple[str, ...]) -> bool:
@@ -164,19 +169,20 @@ class SlidingWindowRateLimiter:
     def is_blocked(self, key: str, now: float | None = None) -> tuple[bool, int]:
         """Check whether key is currently rate-limited without consuming quota."""
         ts = time.monotonic() if now is None else now
-        cutoff = ts - self.window_sec
+        window = self.window_sec
+        cutoff = ts - window
         with self._lock:
-            bucket = self._buckets.get(key)
+            buckets = self._buckets
+            bucket = buckets.get(key)
             if not bucket:
                 return False, 0
             while bucket and bucket[0] <= cutoff:
                 bucket.popleft()
             if not bucket:
-                del self._buckets[key]
+                del buckets[key]
                 return False, 0
             if len(bucket) >= self.max_requests:
-                retry_after = max(1, int(self.window_sec - (ts - bucket[0])) + 1)
-                return True, retry_after
+                return True, max(1, int(window - (ts - bucket[0])) + 1)
             return False, 0
 
     def allow(self, key: str, now: float | None = None) -> tuple[bool, int, int]:
@@ -185,24 +191,25 @@ class SlidingWindowRateLimiter:
         Returns (allowed, remaining_quota, retry_after_sec).
         """
         ts = time.monotonic() if now is None else now
-        cutoff = ts - self.window_sec
+        window = self.window_sec
+        max_req = self.max_requests
+        cutoff = ts - window
         with self._lock:
-            bucket = self._buckets.pop(key, None)
+            buckets = self._buckets
+            bucket = buckets.pop(key, None)
             if bucket is None:
-                if len(self._buckets) >= self.max_buckets:
-                    expired = [k for k, dq in self._buckets.items() if not dq or dq[-1] <= cutoff]
+                if len(buckets) >= self.max_buckets:
+                    expired = [k for k, dq in buckets.items() if not dq or dq[-1] <= cutoff]
                     for k in expired:
-                        del self._buckets[k]
-                    while len(self._buckets) >= self.max_buckets:
-                        self._buckets.pop(next(iter(self._buckets)))
+                        del buckets[k]
+                    while len(buckets) >= self.max_buckets:
+                        buckets.pop(next(iter(buckets)))
                 bucket = deque()
             while bucket and bucket[0] <= cutoff:
                 bucket.popleft()
-            if len(bucket) >= self.max_requests:
-                retry_after = max(1, int(self.window_sec - (ts - bucket[0])) + 1)
-                self._buckets[key] = bucket
-                return False, 0, retry_after
+            if len(bucket) >= max_req:
+                buckets[key] = bucket
+                return False, 0, max(1, int(window - (ts - bucket[0])) + 1)
             bucket.append(ts)
-            self._buckets[key] = bucket
-            remaining = max(0, self.max_requests - len(bucket))
-            return True, remaining, 0
+            buckets[key] = bucket
+            return True, max_req - len(bucket), 0

@@ -5,8 +5,8 @@ from __future__ import annotations
 import asyncio
 import logging
 import math
+import os
 import time
-import uuid
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from typing import Any
@@ -15,6 +15,7 @@ from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response
 from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
+from starlette.datastructures import MutableHeaders
 
 from kiberlabs_api.config import GatewaySettings
 from kiberlabs_api.security import SlidingWindowRateLimiter, verify_api_key
@@ -31,6 +32,39 @@ from kiberlabs_api.services import (
 from kiberlabs_api.storage import GatewayStore
 
 logger = logging.getLogger(__name__)
+
+
+class _AuditASGIMiddleware:
+    """Zero-stream ASGI middleware attaching X-Request-ID and persisting SQLite WAL audit telemetry."""
+
+    def __init__(self, app: Any, store: GatewayStore) -> None:
+        self.app = app
+        self.store = store
+
+    async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        req_id = os.urandom(6).hex()
+        start = time.perf_counter()
+        status_code = 500
+        method, path = scope.get("method", "GET"), scope.get("path", "/")
+
+        async def send_wrapper(message: dict[str, Any]) -> None:
+            nonlocal status_code
+            if message["type"] == "http.response.start":
+                status_code = message["status"]
+                MutableHeaders(scope=message)["X-Request-ID"] = req_id
+            await send(message)
+
+        try:
+            await self.app(scope, receive, send_wrapper)
+        finally:
+            elapsed_ms = (time.perf_counter() - start) * 1000.0
+            try:
+                await asyncio.to_thread(self.store.log_request, req_id, method, path, status_code, elapsed_ms)
+            except Exception as exc:
+                logger.warning("Failed to persist audit log for %s %s: %s", method, path, exc)
 
 
 def create_app(settings: GatewaySettings | None = None) -> FastAPI:
@@ -77,25 +111,7 @@ def create_app(settings: GatewaySettings | None = None) -> FastAPI:
     async def validation_exception_handler(_: Request, exc: RequestValidationError) -> JSONResponse:
         return JSONResponse(status_code=422, content={"detail": _sanitize_non_finite(jsonable_encoder(exc.errors()))})
 
-    @application.middleware("http")
-    async def audit_middleware(request: Request, call_next: Any) -> Response:
-        """Attach X-Request-ID and persist method/path/status/latency telemetry in SQLite WAL."""
-        req_id = uuid.uuid4().hex[:12]
-        start = time.perf_counter()
-        status_code = 500
-        try:
-            response: Response = await call_next(request)
-            status_code = response.status_code
-            response.headers["X-Request-ID"] = req_id
-            return response
-        finally:
-            elapsed_ms = (time.perf_counter() - start) * 1000.0
-            try:
-                await asyncio.to_thread(
-                    store.log_request, req_id, request.method, request.url.path, status_code, elapsed_ms
-                )
-            except Exception as exc:
-                logger.warning("Failed to persist audit log for %s %s: %s", request.method, request.url.path, exc)
+    application.add_middleware(_AuditASGIMiddleware, store=store)
 
     def require_auth_and_quota(
         request: Request,

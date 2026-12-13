@@ -6,6 +6,8 @@ import hashlib
 import math
 import re
 import unicodedata
+from functools import lru_cache
+from operator import itemgetter
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
@@ -15,6 +17,13 @@ from kiberlabs_api.storage import GatewayStore
 
 _MAX_SAFE_AMOUNT = 1e12
 _ZERO_WIDTH_RE = re.compile(r"[\u200b-\u200f\u202a-\u202e\u2060\ufeff\u00ad]")
+_TOKEN_RE = re.compile(r"[a-z0-9]+")
+_LEAD_TRANS = str.maketrans(
+    {c: "'" for c in "\u2018\u2019\u201a\u201b\u2032\u02bc"}
+    | {c: "-" for c in "\u2010\u2011\u2012\u2013\u2014\u2015\u2212"}
+)
+_SIEVE_SORT_KEY = itemgetter("approved", "score", "net_profit_eur")
+_CITATIONS_SORT_KEY = itemgetter("token_overlap")
 
 _HEADING_RE = re.compile(
     r"^(?:#{1,3}\s+|(?:Article|Art[ií]culo|Section|Secci[oó]n|Clause)\s+[0-9]+(?:\.[0-9]+)*)",
@@ -28,9 +37,12 @@ _BUDGET_RE = re.compile(
 
 
 def _clean_non_empty(value: str, min_len: int, field_name: str) -> str:
-    cleaned = "".join(
-        ch for ch in _ZERO_WIDTH_RE.sub("", value.replace("\x00", "")) if unicodedata.category(ch) != "Cf"
-    ).strip()
+    if value.isascii():
+        cleaned = (value.replace("\x00", "") if "\x00" in value else value).strip()
+    else:
+        cleaned = "".join(
+            ch for ch in _ZERO_WIDTH_RE.sub("", value.replace("\x00", "")) if unicodedata.category(ch) != "Cf"
+        ).strip()
     if len(cleaned) < min_len:
         raise ValueError(f"{field_name} must contain at least {min_len} non-whitespace characters")
     return cleaned
@@ -44,7 +56,7 @@ def _reject_bool(value: object) -> object:
 
 def _extract_budget_eur(text: str) -> float | None:
     """Parse first European/US currency expression (with optional k/M) within 50–250,000 EUR."""
-    norm_text = unicodedata.normalize("NFKC", _ZERO_WIDTH_RE.sub("", text))
+    norm_text = text if text.isascii() else unicodedata.normalize("NFKC", _ZERO_WIDTH_RE.sub("", text))
     for match in _BUDGET_RE.finditer(norm_text):
         int_part = match.group(1) or match.group(4) or ""
         dec_part = match.group(2) or match.group(5) or ""
@@ -68,26 +80,7 @@ def _compile_word_matcher(phrases: tuple[str, ...]) -> re.Pattern[str]:
 
 
 def _normalize_lead_text(text: str) -> str:
-    folded = _fold_ascii(text)
-    return folded.translate(
-        str.maketrans(
-            {
-                "\u2018": "'",
-                "\u2019": "'",
-                "\u201a": "'",
-                "\u201b": "'",
-                "\u2032": "'",
-                "\u02bc": "'",
-                "\u2010": "-",
-                "\u2011": "-",
-                "\u2012": "-",
-                "\u2013": "-",
-                "\u2014": "-",
-                "\u2015": "-",
-                "\u2212": "-",
-            }
-        )
-    )
+    return text.lower() if text.isascii() else _fold_ascii(text).translate(_LEAD_TRANS)
 
 
 _SPAM_PHRASES = (
@@ -238,13 +231,13 @@ class SieveBatchRequest(BaseModel):
 
     @model_validator(mode="after")
     def _validate_economics_bounds(self) -> SieveBatchRequest:
-        if self.marketplace_fee_pct + self.return_reserve_pct >= 1.0:
+        fee_plus_reserve = self.marketplace_fee_pct + self.return_reserve_pct
+        if fee_plus_reserve >= 1.0:
             raise ValueError("marketplace_fee_pct + return_reserve_pct must be < 1.0")
         for item in self.items:
-            fees = item.target_resale_eur * (self.marketplace_fee_pct + self.return_reserve_pct)
-            raw_profit = item.target_resale_eur - (item.supplier_price_eur + item.shipping_cost_eur + fees)
-            raw_margin = raw_profit / item.target_resale_eur
-            if not (math.isfinite(raw_profit) and math.isfinite(raw_margin)):
+            resale = item.target_resale_eur
+            raw_profit = resale - (item.supplier_price_eur + item.shipping_cost_eur + resale * fee_plus_reserve)
+            if not (math.isfinite(raw_profit) and math.isfinite(raw_profit / resale)):
                 raise ValueError("Computed economic metrics overflowed to non-finite values")
         return self
 
@@ -308,73 +301,57 @@ class RagQueryRequest(BaseModel):
 
 def evaluate_sieve_batch(req: SieveBatchRequest) -> dict[str, object]:
     """Run deterministic 3-stage net-margin filtering and return ranked approval verdicts."""
+    fee_plus_reserve = req.marketplace_fee_pct + req.return_reserve_pct
+    min_profit = req.min_net_profit_eur
+    min_margin = req.min_net_margin_pct
+    profit_reason = f"net_profit<{min_profit:.2f}"
+    margin_reason = f"net_margin<{min_margin:.0%}"
+
     verdicts: list[dict[str, object]] = []
+    approved_count = 0
     for item in req.items:
-        fees = item.target_resale_eur * (req.marketplace_fee_pct + req.return_reserve_pct)
-        raw_profit = item.target_resale_eur - (item.supplier_price_eur + item.shipping_cost_eur + fees)
-        raw_margin = raw_profit / item.target_resale_eur
+        resale = item.target_resale_eur
+        raw_profit = resale - (item.supplier_price_eur + item.shipping_cost_eur + resale * fee_plus_reserve)
+        raw_margin = raw_profit / resale
         if not (math.isfinite(raw_profit) and math.isfinite(raw_margin)):
             raise ValueError("Computed economic metrics overflowed to non-finite values")
         net_profit = round(raw_profit, 2)
         net_margin = round(raw_margin, 4)
 
-        hard_reasons: list[str] = []
-        if not item.in_stock:
-            hard_reasons.append("out_of_stock")
-        if not item.ships_from_eu:
-            hard_reasons.append("non_eu_dispatch")
-        if item.delivery_days > 5:
-            hard_reasons.append("delivery_days>5")
-        if item.rating < 4.2:
-            hard_reasons.append("rating<4.2")
-
-        if hard_reasons:
-            approved = False
-            reasons = hard_reasons
-            score = 0.0
-        else:
-            econ_reasons: list[str] = []
-            if net_profit < req.min_net_profit_eur:
-                econ_reasons.append(f"net_profit<{req.min_net_profit_eur:.2f}")
-            if net_margin < req.min_net_margin_pct:
-                econ_reasons.append(f"net_margin<{req.min_net_margin_pct:.0%}")
-
-            if econ_reasons:
-                approved = False
-                reasons = econ_reasons
-                score = round(max(0.0, net_margin * 100.0), 1)
-            else:
-                approved = True
-                reasons = ["passed_all_gates"]
-                score = round(
-                    min(
-                        100.0,
-                        min(55.0, net_margin * 140.0)
-                        + (item.rating / 5.0) * 25.0
-                        + max(0.0, (6 - item.delivery_days) * 4.0),
-                    ),
-                    1,
+        if not (item.in_stock and item.ships_from_eu and item.delivery_days <= 5 and item.rating >= 4.2):
+            approved, score = False, 0.0
+            reasons = [
+                r
+                for ok, r in (
+                    (item.in_stock, "out_of_stock"),
+                    (item.ships_from_eu, "non_eu_dispatch"),
+                    (item.delivery_days <= 5, "delivery_days>5"),
+                    (item.rating >= 4.2, "rating<4.2"),
                 )
+                if not ok
+            ]
+        elif net_profit < min_profit or net_margin < min_margin:
+            approved = False
+            reasons = [r for bad, r in ((net_profit < min_profit, profit_reason), (net_margin < min_margin, margin_reason)) if bad]
+            score = round(max(0.0, net_margin * 100.0), 1)
+        else:
+            approved = True
+            approved_count += 1
+            reasons = ["passed_all_gates"]
+            score = round(
+                min(100.0, min(55.0, net_margin * 140.0) + (item.rating / 5.0) * 25.0 + max(0.0, (6 - item.delivery_days) * 4.0)),
+                1,
+            )
 
         verdicts.append(
             {
-                "sku": item.sku,
-                "title": item.title,
-                "approved": approved,
-                "net_profit_eur": net_profit,
-                "net_margin_pct": net_margin,
-                "score": score,
-                "reasons": reasons,
+                "sku": item.sku, "title": item.title, "approved": approved,
+                "net_profit_eur": net_profit, "net_margin_pct": net_margin, "score": score, "reasons": reasons,
             }
         )
 
-    verdicts.sort(key=lambda v: (bool(v["approved"]), float(v["score"]), float(v["net_profit_eur"])), reverse=True)
-    approved_count = sum(1 for v in verdicts if v["approved"])
-    return {
-        "processed": len(verdicts),
-        "approved_count": approved_count,
-        "verdicts": verdicts,
-    }
+    verdicts.sort(key=_SIEVE_SORT_KEY, reverse=True)
+    return {"processed": len(verdicts), "approved_count": approved_count, "verdicts": verdicts}
 
 
 def classify_lead_service(text: str) -> str | None:
@@ -420,38 +397,45 @@ def handle_lead_webhook(req: LeadWebhookRequest, store: GatewayStore) -> dict[st
     }
 
 
+@lru_cache(maxsize=512)
+def _fold_unicode_cached(text: str) -> str:
+    nfkd = unicodedata.normalize("NFKD", _ZERO_WIDTH_RE.sub("", text))
+    return "".join(ch for ch in nfkd if not unicodedata.combining(ch)).lower()
+
+
 def _fold_ascii(text: str) -> str:
     """Fold Unicode diacritics into lowercase ASCII for accent-insensitive EN/ES matching."""
-    cleaned = _ZERO_WIDTH_RE.sub("", text)
-    nfkd = unicodedata.normalize("NFKD", cleaned)
+    if text.isascii():
+        return text.lower()
+    if len(text) <= 512:
+        return _fold_unicode_cached(text)
+    nfkd = unicodedata.normalize("NFKD", _ZERO_WIDTH_RE.sub("", text))
     return "".join(ch for ch in nfkd if not unicodedata.combining(ch)).lower()
 
 
 def _split_section_text(text: str, max_chars: int) -> list[str]:
     """Split oversized section bodies on whitespace into bounded chunks <= max_chars."""
-    cleaned = " ".join(text.split())
-    if not cleaned:
+    words = text.split()
+    if not words:
         return []
-    if len(cleaned) <= max_chars:
-        return [cleaned]
     parts: list[str] = []
     buf: list[str] = []
     buf_len = 0
-    for word in cleaned.split(" "):
-        if len(word) > max_chars:
+    for word in words:
+        wlen = len(word)
+        if wlen > max_chars:
             if buf:
                 parts.append(" ".join(buf))
                 buf, buf_len = [], 0
-            for start in range(0, len(word), max_chars):
+            for start in range(0, wlen, max_chars):
                 parts.append(word[start : start + max_chars])
             continue
-        if buf and buf_len + 1 + len(word) > max_chars:
+        if buf and buf_len + 1 + wlen > max_chars:
             parts.append(" ".join(buf))
-            buf = [word]
-            buf_len = len(word)
+            buf, buf_len = [word], wlen
         else:
             buf.append(word)
-            buf_len += len(word) + (1 if buf_len else 0)
+            buf_len += wlen + (1 if buf_len else 0)
     if buf:
         parts.append(" ".join(buf))
     return parts
@@ -499,36 +483,41 @@ def index_rag_document(req: RagDocumentRequest, store: GatewayStore, max_chars: 
 
 def query_rag_citations(req: RagQueryRequest, store: GatewayStore) -> dict[str, object]:
     """Sanitize query against FTS5 injection, run BM25 search, and abstain on weak evidence."""
-    tokens = list(
-        dict.fromkeys(
-            t for t in re.findall(r"[a-z0-9]+", _fold_ascii(req.query)) if len(t) >= 2 and t not in _STOPWORDS
-        )
-    )[:32]
+    tokens: list[str] = []
+    seen: set[str] = set()
+    for match in _TOKEN_RE.finditer(_fold_ascii(req.query)):
+        tok = match.group(0)
+        if len(tok) >= 2 and tok not in _STOPWORDS and tok not in seen:
+            seen.add(tok)
+            tokens.append(tok)
+            if len(tokens) == 32:
+                break
     if not tokens:
         return {"status": "INSUFFICIENT_EVIDENCE", "citations": [], "verified": True}
 
     fts_expr = " OR ".join(f'"{tok}"' for tok in tokens)
     rows = store.search_rag_fts(fts_expr, top_k=max(req.top_k * 5, 25))
 
+    n_tokens = len(tokens)
+    min_overlap = req.min_token_overlap
     citations: list[dict[str, object]] = []
     for row in rows:
-        cand_tokens = set(re.findall(r"[a-z0-9]+", _fold_ascii(f"{row['title']} {row['section_ref']} {row['text']}")))
-        overlap = round(sum(1 for t in tokens if t in cand_tokens) / len(tokens), 4)
-        if overlap < req.min_token_overlap:
+        cand_tokens = {
+            m.group(0)
+            for m in _TOKEN_RE.finditer(_fold_ascii(f"{row['title']} {row['section_ref']} {row['text']}"))
+        }
+        overlap = round(sum(t in cand_tokens for t in tokens) / n_tokens, 4)
+        if overlap < min_overlap:
             continue
         citations.append(
             {
-                "chunk_id": row["chunk_id"],
-                "doc_id": row["doc_id"],
-                "title": row["title"],
-                "section_ref": row["section_ref"],
-                "token_overlap": overlap,
-                "snippet": str(row["text"])[:240],
-                "chunk_hash": row["chunk_hash"],
+                "chunk_id": row["chunk_id"], "doc_id": row["doc_id"], "title": row["title"],
+                "section_ref": row["section_ref"], "token_overlap": overlap,
+                "snippet": str(row["text"])[:240], "chunk_hash": row["chunk_hash"],
             }
         )
 
-    citations.sort(key=lambda c: float(c["token_overlap"]), reverse=True)
+    citations.sort(key=_CITATIONS_SORT_KEY, reverse=True)
     citations = citations[: req.top_k]
     if not citations:
         return {"status": "INSUFFICIENT_EVIDENCE", "citations": [], "verified": True}
