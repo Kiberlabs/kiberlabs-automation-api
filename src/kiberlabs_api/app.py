@@ -32,14 +32,20 @@ from kiberlabs_api.services import (
 from kiberlabs_api.storage import GatewayStore
 
 logger = logging.getLogger(__name__)
+_MAX_REQUEST_BODY_BYTES = 1_048_576
+
+
+class _RequestBodyTooLarge(Exception):
+    """Internal signal raised when a streamed HTTP request body exceeds the gateway limit."""
 
 
 class _AuditASGIMiddleware:
-    """Zero-stream ASGI middleware attaching X-Request-ID and persisting SQLite WAL audit telemetry."""
+    """Zero-stream ASGI middleware attaching X-Request-ID, bounding body size, and persisting SQLite audit telemetry."""
 
-    def __init__(self, app: Any, store: GatewayStore) -> None:
+    def __init__(self, app: Any, store: GatewayStore, max_body_bytes: int = _MAX_REQUEST_BODY_BYTES) -> None:
         self.app = app
         self.store = store
+        self.max_body_bytes = max_body_bytes
 
     async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
         if scope["type"] != "http":
@@ -48,17 +54,66 @@ class _AuditASGIMiddleware:
         req_id = os.urandom(6).hex()
         start = time.perf_counter()
         status_code = 500
+        response_started = False
+        body_too_large = False
         method, path = scope.get("method", "GET"), scope.get("path", "/")
 
-        async def send_wrapper(message: dict[str, Any]) -> None:
-            nonlocal status_code
+        async def send_with_rid(message: dict[str, Any]) -> None:
+            nonlocal status_code, response_started
             if message["type"] == "http.response.start":
+                response_started = True
                 status_code = message["status"]
                 MutableHeaders(scope=message)["X-Request-ID"] = req_id
             await send(message)
 
+        async def send_wrapper(message: dict[str, Any]) -> None:
+            if body_too_large and not response_started:
+                return
+            await send_with_rid(message)
+
         try:
-            await self.app(scope, receive, send_wrapper)
+            cl_values = [v for k, v in (scope.get("headers") or ()) if k.lower() == b"content-length"]
+            if cl_values:
+                if len(set(cl_values)) > 1:
+                    resp = JSONResponse(status_code=400, content={"detail": "Conflicting Content-Length headers"})
+                    await resp(scope, receive, send_with_rid)
+                    return
+                try:
+                    content_length = int(cl_values[0].decode("ascii").strip())
+                except (UnicodeDecodeError, ValueError):
+                    resp = JSONResponse(status_code=400, content={"detail": "Invalid Content-Length header"})
+                    await resp(scope, receive, send_with_rid)
+                    return
+                if content_length < 0:
+                    resp = JSONResponse(status_code=400, content={"detail": "Invalid Content-Length header"})
+                    await resp(scope, receive, send_with_rid)
+                    return
+                if content_length > self.max_body_bytes:
+                    resp = JSONResponse(status_code=413, content={"detail": "Request body too large"})
+                    await resp(scope, receive, send_with_rid)
+                    return
+
+            bytes_read = 0
+            max_body_bytes = self.max_body_bytes
+
+            async def receive_wrapper() -> dict[str, Any]:
+                nonlocal bytes_read, body_too_large
+                message = await receive()
+                if message.get("type") == "http.request":
+                    bytes_read += len(message.get("body", b""))
+                    if bytes_read > max_body_bytes:
+                        body_too_large = True
+                        raise _RequestBodyTooLarge()
+                return message
+
+            try:
+                await self.app(scope, receive_wrapper, send_wrapper)
+            except _RequestBodyTooLarge:
+                if response_started:
+                    raise
+            if body_too_large and not response_started:
+                resp = JSONResponse(status_code=413, content={"detail": "Request body too large"})
+                await resp(scope, receive, send_with_rid)
         finally:
             elapsed_ms = (time.perf_counter() - start) * 1000.0
             try:
@@ -109,7 +164,11 @@ def create_app(settings: GatewaySettings | None = None) -> FastAPI:
 
     @application.exception_handler(RequestValidationError)
     async def validation_exception_handler(_: Request, exc: RequestValidationError) -> JSONResponse:
-        return JSONResponse(status_code=422, content={"detail": _sanitize_non_finite(jsonable_encoder(exc.errors()))})
+        try:
+            detail: Any = _sanitize_non_finite(jsonable_encoder(exc.errors()))
+        except RecursionError:
+            detail = "Validation error: payload nesting too deep"
+        return JSONResponse(status_code=422, content={"detail": detail})
 
     application.add_middleware(_AuditASGIMiddleware, store=store)
 
@@ -174,7 +233,10 @@ def create_app(settings: GatewaySettings | None = None) -> FastAPI:
         _: str = Depends(require_auth_and_quota),
     ) -> dict[str, object]:
         """Index a structured regulatory/policy document into SQLite FTS5 by Article/Section."""
-        return index_rag_document(payload, store)
+        try:
+            return index_rag_document(payload, store)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
 
     @application.post("/v1/rag/query", tags=["rag"])
     def post_rag_query(

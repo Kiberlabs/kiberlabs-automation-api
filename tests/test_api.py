@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import asyncio
 from concurrent.futures import ThreadPoolExecutor
 import importlib
 import json
 import random
+import socket
 import sqlite3
 import tempfile
 import threading
@@ -14,19 +16,27 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from fastapi import Request
 from fastapi.testclient import TestClient
 from pydantic import ValidationError
 
 import kiberlabs_api.app as app_module
 from kiberlabs_api.app import create_app
 from kiberlabs_api.config import GatewaySettings
-from kiberlabs_api.security import SlidingWindowRateLimiter, validate_public_http_url
+from kiberlabs_api.security import (
+    SlidingWindowRateLimiter,
+    resolve_public_http_ips,
+    validate_public_http_url,
+    verify_api_key,
+)
 from kiberlabs_api.services import (
     LeadWebhookRequest,
+    RagDocumentRequest,
     SieveBatchRequest,
     _extract_budget_eur,
     classify_lead_service,
     evaluate_sieve_batch,
+    index_rag_document,
 )
 from kiberlabs_api.storage import GatewayStore
 
@@ -1384,4 +1394,254 @@ def test_ssrf_rejects_trailing_hyphen_tld_hostnames(bad_url: str) -> None:
         validate_public_http_url(bad_url)
     assert validate_public_http_url("https://a.co/") == "https://a.co/"
     assert validate_public_http_url("https://sub-1.example.com/") == "https://sub-1.example.com/"
+
+
+async def _send_raw_asgi_request(
+    app: Any,
+    method: str,
+    path: str,
+    headers: list[tuple[bytes, bytes]],
+    chunks: list[bytes] | None = None,
+) -> tuple[int | None, bytes]:
+    body_chunks = chunks if chunks is not None else [b""]
+    sent: list[dict[str, Any]] = []
+    idx = 0
+
+    async def receive() -> dict[str, Any]:
+        nonlocal idx
+        if idx < len(body_chunks):
+            chunk = body_chunks[idx]
+            idx += 1
+            return {"type": "http.request", "body": chunk, "more_body": idx < len(body_chunks)}
+        return {"type": "http.disconnect"}
+
+    async def send(message: dict[str, Any]) -> None:
+        sent.append(message)
+
+    scope: dict[str, Any] = {
+        "type": "http",
+        "asgi": {"version": "3.0"},
+        "http_version": "1.1",
+        "method": method,
+        "scheme": "http",
+        "path": path,
+        "raw_path": path.encode("ascii"),
+        "query_string": b"",
+        "headers": headers,
+        "client": ("127.0.0.1", 12345),
+        "server": ("testserver", 80),
+    }
+    await app(scope, receive, send)
+    status = next((m["status"] for m in sent if m["type"] == "http.response.start"), None)
+    body = b"".join(m.get("body", b"") for m in sent if m["type"] == "http.response.body")
+    return status, body
+
+
+def test_non_ascii_api_key_returns_401_and_counts_toward_throttle(tmp_path: Path) -> None:
+    assert verify_api_key("caf\xe9", ("secret-key",)) is False
+    assert verify_api_key("caf\xe9", ("caf\xe9",)) is True
+
+    settings = GatewaySettings(api_keys=("secret-key",), db_path=tmp_path / "nonascii.db", rate_limit_requests=5)
+    app = create_app(settings)
+    try:
+        statuses = [
+            asyncio.run(_send_raw_asgi_request(app, "GET", "/v1/audit/recent", [(b"x-api-key", b"caf\xe9")]))[0]
+            for _ in range(12)
+        ]
+        assert statuses[:10] == [401] * 10
+        assert statuses[10:] == [429, 429]
+    finally:
+        app.state.store.close()
+
+
+def test_rag_section_ref_truncation_and_chunk_limit(tmp_path: Path) -> None:
+    with _build_client(tmp_path) as client:
+        headers = {"X-API-Key": "kl-test-secret-key"}
+        bomb1 = client.post(
+            "/v1/rag/documents",
+            headers=headers,
+            json={"doc_id": "BOMB-1", "title": "Test", "content": "# " + "ab " * 66_666},
+        )
+        assert bomb1.status_code == 200
+        assert bomb1.json()["chunks_indexed"] == 167
+
+        store = client.app.state.store  # type: ignore[attr-defined]
+        with store._connect() as conn:
+            max_ref_len, sum_ref_len = conn.execute(
+                "SELECT MAX(LENGTH(section_ref)), SUM(LENGTH(section_ref)) FROM rag_chunks WHERE doc_id = 'BOMB-1'"
+            ).fetchone()
+        assert max_ref_len <= 175
+        assert sum_ref_len < 40_000
+
+        q_resp = client.post("/v1/rag/query", headers=headers, json={"query": "ab", "top_k": 10})
+        assert q_resp.status_code == 200
+        assert all(len(c["section_ref"]) <= 175 for c in q_resp.json()["citations"])
+
+        bomb2_content = "# a\n" * 50_000
+        bomb2 = client.post(
+            "/v1/rag/documents",
+            headers=headers,
+            json={"doc_id": "BOMB-2", "title": "Test", "content": bomb2_content},
+        )
+        assert bomb2.status_code == 422
+
+        with pytest.raises(ValueError, match="chunk limit"):
+            index_rag_document(RagDocumentRequest(doc_id="BOMB-2", title="Test", content=bomb2_content), store)
+
+
+def test_in_memory_sqlite_shared_across_fastapi_worker_threads() -> None:
+    cfg = GatewaySettings(api_keys=("mem-key",), db_path=Path(":memory:"), rate_limit_requests=100)
+    with TestClient(create_app(cfg)) as client:
+        headers = {"X-API-Key": "mem-key"}
+        health = client.get("/health")
+        assert health.status_code == 200
+        assert health.json()["journal_mode"] == "memory"
+
+        payload = {"channel": "web", "message_id": "m1", "sender_id": "s1", "text": "budget 500 EUR"}
+        first = client.post("/v1/leads/webhook", headers=headers, json=payload)
+        dup = client.post("/v1/leads/webhook", headers=headers, json=payload)
+        assert first.status_code == 200 and first.json()["duplicate"] is False
+        assert dup.status_code == 200 and dup.json()["duplicate"] is True
+
+        ing = client.post(
+            "/v1/rag/documents",
+            headers=headers,
+            json={"doc_id": "MEM-1", "title": "Policy", "content": "Article 1: Retention\nKeep audit logs for 90 days."},
+        )
+        assert ing.status_code == 200
+        q_resp = client.post("/v1/rag/query", headers=headers, json={"query": "audit logs 90 days"})
+        assert q_resp.status_code == 200 and q_resp.json()["status"] == "GROUNDED"
+
+        def hit_webhook(_: int) -> dict[str, object]:
+            r = client.post(
+                "/v1/leads/webhook",
+                headers=headers,
+                json={"channel": "web", "message_id": "shared-mem", "sender_id": "s2", "text": "budget 600 EUR"},
+            )
+            assert r.status_code == 200
+            return r.json()
+
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            results = list(pool.map(hit_webhook, range(8)))
+        assert sum(1 for item in results if item["duplicate"] is False) == 1
+
+        audit = client.get("/v1/audit/recent?limit=20", headers=headers)
+        assert audit.status_code == 200
+        assert any(item["path"] == "/v1/leads/webhook" for item in audit.json()["items"])
+
+
+@pytest.mark.parametrize(
+    ("text", "expected_status"),
+    [
+        ("Please unsub\ufe0fscribe me, budget \u20ac500", "COMPLAINT_OPTOUT"),
+        ("delete\ufe0f my data 500 EUR", "COMPLAINT_OPTOUT"),
+        ("borra\ufe0f mis datos 500 EUR", "COMPLAINT_OPTOUT"),
+        ("crypto\ufe0f airdrop", "SPAM_BLOCKED"),
+        ("unsub\ufe0escribe me", "COMPLAINT_OPTOUT"),
+        ("unsub\U000e0100scribe me", "COMPLAINT_OPTOUT"),
+        ("opt\u0489 out please", "COMPLAINT_OPTOUT"),
+    ],
+)
+def test_variation_selector_and_invisible_marks_do_not_bypass_optout_or_spam(
+    tmp_path: Path, text: str, expected_status: str
+) -> None:
+    with _build_client(tmp_path) as client:
+        resp = client.post(
+            "/v1/leads/webhook",
+            headers={"X-API-Key": "kl-test-secret-key"},
+            json={"channel": "whatsapp", "message_id": f"vs-{abs(hash(text))}", "sender_id": "s1", "text": text},
+        )
+        assert resp.status_code == 200
+        assert resp.json()["status"] == expected_status
+        assert resp.json()["estimated_budget_eur"] is None
+
+
+def test_ssrf_blocks_metadata_goog_svc_and_resolves_pinned_ips(monkeypatch: pytest.MonkeyPatch) -> None:
+    for bad_url in (
+        "http://metadata.goog/computeMetadata/v1/",
+        "http://metadata.goog./",
+        "http://kubernetes.default.svc/",
+        "http://api.default.svc/",
+    ):
+        with pytest.raises(ValueError):
+            validate_public_http_url(bad_url)
+
+    def make_fake_resolver(addrs: list[str]) -> Any:
+        def _fake(host: str, port: int, type: int = 0) -> list[tuple[Any, ...]]:
+            return [(socket.AF_INET6 if ":" in addr else socket.AF_INET, type, 0, "", (addr, port)) for addr in addrs]
+
+        return _fake
+
+    for url, addrs in (
+        ("http://169.254.169.254.nip.io/", ["169.254.169.254"]),
+        ("http://localtest.me/", ["127.0.0.1"]),
+        ("http://rebind.example.com/", ["93.184.216.34", "127.0.0.1"]),
+        ("http://scoped.example.com/", ["fe80::1%eth0"]),
+    ):
+        monkeypatch.setattr(socket, "getaddrinfo", make_fake_resolver(addrs))
+        with pytest.raises(ValueError):
+            resolve_public_http_ips(url)
+
+    monkeypatch.setattr(socket, "getaddrinfo", make_fake_resolver(["93.184.216.34", "93.184.216.34"]))
+    assert resolve_public_http_ips("https://example.com/") == ("93.184.216.34",)
+
+
+def test_pre_auth_body_size_limit_chunked_and_deep_json_nesting(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    body_called = False
+    orig_body = Request.body
+
+    async def spy_body(self: Request) -> bytes:
+        nonlocal body_called
+        body_called = True
+        return await orig_body(self)
+
+    monkeypatch.setattr(Request, "body", spy_body)
+
+    settings = GatewaySettings(api_keys=("kl-test-secret-key",), db_path=tmp_path / "limits.db")
+    app = create_app(settings)
+    try:
+        big_len = str(1_048_577).encode("ascii")
+        st_cl, _ = asyncio.run(
+            _send_raw_asgi_request(
+                app,
+                "POST",
+                "/v1/rag/documents",
+                [(b"content-type", b"application/json"), (b"content-length", big_len)],
+                [b"{}"],
+            )
+        )
+        assert st_cl == 413
+        assert body_called is False
+
+        st_chunked, _ = asyncio.run(
+            _send_raw_asgi_request(
+                app,
+                "POST",
+                "/v1/rag/documents",
+                [(b"content-type", b"application/json")],
+                [b"a" * 600_000, b"b" * 600_000],
+            )
+        )
+        assert st_chunked == 413
+
+        for bad_headers in (
+            [(b"content-length", b"abc")],
+            [(b"content-length", b"-5")],
+            [(b"content-length", b"10"), (b"content-length", b"20")],
+        ):
+            st_bad, _ = asyncio.run(_send_raw_asgi_request(app, "POST", "/v1/rag/documents", bad_headers, [b"{}"]))
+            assert st_bad == 400
+    finally:
+        app.state.store.close()
+
+    with _build_client(tmp_path / "nested") as client:
+        deep = '{"a":' * 5000 + "1" + "}" * 5000
+        resp = client.post(
+            "/v1/rag/documents",
+            headers={"Content-Type": "application/json", "X-API-Key": "kl-test-secret-key"},
+            content=deep,
+        )
+        assert resp.status_code == 422
 

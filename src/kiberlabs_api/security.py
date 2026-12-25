@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import hashlib
 import hmac
 import ipaddress
 import re
+import socket
 import threading
 import time
 from collections import deque
@@ -21,10 +23,11 @@ _INTERNAL_HOSTS = frozenset(
         "ip6-loopback",
         "metadata",
         "metadata.google.internal",
+        "metadata.goog",
         "instance-data",
     }
 )
-_INTERNAL_SUFFIXES = (".local", ".internal", ".localhost", ".localdomain", ".lan", ".home.arpa", ".corp", ".intranet")
+_INTERNAL_SUFFIXES = (".local", ".internal", ".localhost", ".localdomain", ".lan", ".home.arpa", ".corp", ".intranet", ".svc")
 _IPV4_PART_RE = re.compile(r"^(?:0[xX][0-9a-fA-F]+|0[0-7]*|[1-9][0-9]*)$")
 _DNS_LABEL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
 _BAD_URL_CHARS_RE = re.compile(r"[\s\\\x00-\x1f\x7f]")
@@ -135,20 +138,51 @@ def validate_public_http_url(url: str) -> str:
     Rejects non-HTTP schemes, control chars, whitespace, backslashes, invalid ports,
     embedded credentials, localhost, internal suffixes, obfuscated IPv4 literals,
     malformed DNS labels/numeric TLDs, CGNAT, and wrapped/non-public IPv6 addresses.
+    Static check only; callers fetching URLs should use resolve_public_http_ips and pin the IP.
     """
     if not isinstance(url, str):
         raise ValueError(f"Invalid HTTP(S) URL: {url!r}")
     return _validate_public_http_url_impl(url)
 
 
+def resolve_public_http_ips(url: str) -> tuple[str, ...]:
+    """Validate URL statically, resolve A/AAAA records, reject non-public IPs, and return pinnable IPs."""
+    validated = validate_public_http_url(url)
+    parsed = urlsplit(validated)
+    host = (parsed.hostname or "").rstrip(".")
+    port = parsed.port if parsed.port is not None else (443 if parsed.scheme.lower() == "https" else 80)
+    try:
+        infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    except OSError as exc:
+        raise ValueError(f"Failed to resolve hostname: {host!r}") from exc
+    resolved: list[str] = []
+    seen: set[str] = set()
+    for info in infos:
+        raw_addr = str(info[4][0])
+        if "%" in raw_addr:
+            raise ValueError(f"Blocked scoped IP address: {raw_addr!r}")
+        ip = ipaddress.ip_address(raw_addr)
+        if _is_blocked_ip(ip):
+            raise ValueError(f"Blocked non-public resolved IP address: {raw_addr!r}")
+        normalized = str(ip)
+        if normalized not in seen:
+            seen.add(normalized)
+            resolved.append(normalized)
+    if not resolved:
+        raise ValueError(f"Hostname resolved to no IP addresses: {host!r}")
+    return tuple(resolved)
+
+
 def verify_api_key(candidate: str | None, valid_keys: tuple[str, ...]) -> bool:
     """Verify an incoming X-API-Key header using constant-time HMAC comparison."""
     if not candidate or not candidate.strip() or not valid_keys:
         return False
+    cand_digest = hashlib.sha256(candidate.encode("utf-8")).digest()
     matched = False
     for key in valid_keys:
         if key:
-            matched |= hmac.compare_digest(candidate, key)
+            key_digest = hashlib.sha256(key.encode("utf-8")).digest()
+            matched |= hmac.compare_digest(cand_digest, key_digest)
     return matched
 
 

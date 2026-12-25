@@ -12,7 +12,6 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Iterator
 
-_SQLITE_IN_BATCH_SIZE = 500
 _SQLITE_OPEN_MAX_ATTEMPTS = 6
 
 
@@ -79,10 +78,13 @@ class GatewayStore:
     def __init__(self, db_path: str | Path) -> None:
         """Initialize SQLite in WAL mode (busy_timeout=5000ms) and bootstrap schema tables."""
         self.db_path = Path(db_path)
-        if str(self.db_path) != ":memory:":
+        self._is_memory = str(self.db_path) == ":memory:"
+        if not self._is_memory:
             self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._local = threading.local()
         self._conns_lock = threading.Lock()
+        self._memory_lock = threading.RLock()
+        self._memory_conn: sqlite3.Connection | None = None
         self._conns: set[sqlite3.Connection] = set()
         self._closed = False
         self._finalizer = weakref.finalize(self, _close_tracked_conns, self._conns, self._conns_lock)
@@ -90,7 +92,10 @@ class GatewayStore:
         conn = self._open_connection(init_schema=True)
         with self._conns_lock:
             self._conns.add(conn)
-            self._local.conn = conn
+            if self._is_memory:
+                self._memory_conn = conn
+            else:
+                self._local.conn = conn
 
     def _open_connection(self, init_schema: bool = False) -> sqlite3.Connection:
         """Open a SQLite connection configured for concurrent WAL readers/writers."""
@@ -129,9 +134,12 @@ class GatewayStore:
         raise sqlite3.OperationalError("database is locked")
 
     def _conn(self) -> sqlite3.Connection:
-        """Return this thread's persistent WAL connection."""
+        """Return this thread's persistent WAL connection (or shared :memory: connection)."""
         if self._closed:
             raise sqlite3.ProgrammingError("Cannot operate on a closed GatewayStore.")
+        if self._is_memory:
+            assert self._memory_conn is not None
+            return self._memory_conn
         conn = getattr(self._local, "conn", None)
         if conn is None:
             new_conn = self._open_connection()
@@ -146,7 +154,12 @@ class GatewayStore:
 
     @contextmanager
     def _connect(self) -> Iterator[sqlite3.Connection]:
-        """Yield this thread's persistent WAL connection inside a transaction context."""
+        """Yield this thread's persistent WAL connection (or locked shared :memory: connection)."""
+        if self._is_memory:
+            with self._memory_lock:
+                with self._conn() as conn:
+                    yield conn
+            return
         with self._conn() as conn:
             yield conn
 
@@ -154,6 +167,7 @@ class GatewayStore:
         """Close all tracked thread-local SQLite connections cleanly."""
         with self._conns_lock:
             self._closed = True
+            self._memory_conn = None
         _close_tracked_conns(self._conns, self._conns_lock)
         self._local = threading.local()
         self._finalizer.detach()
@@ -166,7 +180,7 @@ class GatewayStore:
 
     def journal_mode(self) -> str:
         """Return active SQLite journal mode (expected: 'wal')."""
-        with self._conn() as conn:
+        with self._connect() as conn:
             row = conn.execute("PRAGMA journal_mode;").fetchone()
             return str(row[0]).lower() if row else ""
 
@@ -180,7 +194,7 @@ class GatewayStore:
     ) -> None:
         """Persist one HTTP request telemetry row to api_audit_log."""
         now_iso = datetime.now(timezone.utc).isoformat()
-        with self._conn() as conn:
+        with self._connect() as conn:
             conn.execute(
                 "INSERT INTO api_audit_log (request_id, method, path, status_code, latency_ms, created_at) "
                 "VALUES (?, ?, ?, ?, ?, ?)",
@@ -190,7 +204,7 @@ class GatewayStore:
     def recent_audit(self, limit: int = 20) -> list[dict[str, object]]:
         """Return the latest API audit log records ordered newest-first."""
         bounded = max(1, min(int(limit), 100))
-        with self._conn() as conn:
+        with self._connect() as conn:
             rows = conn.execute(
                 "SELECT request_id, method, path, status_code, latency_ms, created_at "
                 "FROM api_audit_log ORDER BY id DESC LIMIT ?",
@@ -214,7 +228,7 @@ class GatewayStore:
         """
         now_iso = datetime.now(timezone.utc).isoformat()
         try:
-            with self._conn() as conn:
+            with self._connect() as conn:
                 conn.execute(
                     "INSERT INTO webhook_events (channel, message_id, sender_id, status, created_at) "
                     "VALUES (?, ?, ?, ?, ?)",
@@ -226,17 +240,12 @@ class GatewayStore:
 
     def upsert_rag_chunks(self, doc_id: str, rows: list[tuple[str, str, str, str, str]]) -> int:
         """Atomically replace all indexed chunks for doc_id across both rag_chunks and FTS5."""
-        with self._conn() as conn:
+        with self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE;")
-            old_ids = [
-                r[0]
-                for r in conn.execute("SELECT chunk_id FROM rag_chunks WHERE doc_id = ?", (doc_id,)).fetchall()
-            ]
-            if old_ids:
-                for start in range(0, len(old_ids), _SQLITE_IN_BATCH_SIZE):
-                    batch = old_ids[start : start + _SQLITE_IN_BATCH_SIZE]
-                    placeholders = ",".join("?" for _ in batch)
-                    conn.execute(f"DELETE FROM rag_chunks_fts WHERE chunk_id IN ({placeholders})", batch)
+            conn.execute(
+                "DELETE FROM rag_chunks_fts WHERE chunk_id IN (SELECT chunk_id FROM rag_chunks WHERE doc_id = ?)",
+                (doc_id,),
+            )
             conn.execute("DELETE FROM rag_chunks WHERE doc_id = ?", (doc_id,))
 
             conn.executemany(
@@ -255,7 +264,7 @@ class GatewayStore:
         if not fts_expr or not fts_expr.strip():
             return []
         bounded_k = max(1, min(int(top_k), 250))
-        with self._conn() as conn:
+        with self._connect() as conn:
             rows = conn.execute(
                 """
                 SELECT

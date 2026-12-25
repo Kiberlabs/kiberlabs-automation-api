@@ -16,6 +16,8 @@ from kiberlabs_api.security import validate_public_http_url
 from kiberlabs_api.storage import GatewayStore
 
 _MAX_SAFE_AMOUNT = 1e12
+_MAX_SECTION_REF_CHARS = 160
+_MAX_RAG_CHUNKS = 500
 _ZERO_WIDTH_RE = re.compile(r"[\u200b-\u200f\u202a-\u202e\u2060\ufeff\u00ad]")
 _TOKEN_RE = re.compile(r"[a-z0-9]+")
 _LEAD_TRANS = str.maketrans(
@@ -397,10 +399,16 @@ def handle_lead_webhook(req: LeadWebhookRequest, store: GatewayStore) -> dict[st
     }
 
 
+def _fold_unicode(text: str) -> str:
+    nfkd = unicodedata.normalize("NFKD", _ZERO_WIDTH_RE.sub("", text))
+    return "".join(
+        ch for ch in nfkd if not unicodedata.combining(ch) and unicodedata.category(ch) not in ("Cf", "Mn", "Me")
+    ).lower()
+
+
 @lru_cache(maxsize=512)
 def _fold_unicode_cached(text: str) -> str:
-    nfkd = unicodedata.normalize("NFKD", _ZERO_WIDTH_RE.sub("", text))
-    return "".join(ch for ch in nfkd if not unicodedata.combining(ch)).lower()
+    return _fold_unicode(text)
 
 
 def _fold_ascii(text: str) -> str:
@@ -409,8 +417,7 @@ def _fold_ascii(text: str) -> str:
         return text.lower()
     if len(text) <= 512:
         return _fold_unicode_cached(text)
-    nfkd = unicodedata.normalize("NFKD", _ZERO_WIDTH_RE.sub("", text))
-    return "".join(ch for ch in nfkd if not unicodedata.combining(ch)).lower()
+    return _fold_unicode(text)
 
 
 def _split_section_text(text: str, max_chars: int) -> list[str]:
@@ -457,8 +464,9 @@ def index_rag_document(req: RagDocumentRequest, store: GatewayStore, max_chars: 
             if buf:
                 sections.append((current_ref, buf))
                 buf = []
-            current_ref = line.lstrip("#").strip().rstrip(":")
-            buf.append(line.lstrip("#").strip())
+            stripped = line.lstrip("#").strip()
+            current_ref = stripped.rstrip(":")[:_MAX_SECTION_REF_CHARS].rstrip() or "General"
+            buf.append(stripped)
         else:
             buf.append(line)
     if buf:
@@ -470,6 +478,8 @@ def index_rag_document(req: RagDocumentRequest, store: GatewayStore, max_chars: 
         body = " ".join(lines).strip()
         for part_idx, segment in enumerate(_split_section_text(body, max_chars), start=1):
             seq += 1
+            if seq > _MAX_RAG_CHUNKS:
+                raise ValueError(f"Document exceeds maximum chunk limit ({_MAX_RAG_CHUNKS})")
             part_ref = ref if part_idx == 1 else f"{ref} (part {part_idx})"
             chunk_id = f"{req.doc_id}::c{seq:03d}"
             chunk_hash = hashlib.sha256(f"{req.doc_id}|{part_ref}|{segment}".encode("utf-8")).hexdigest()[:16]
