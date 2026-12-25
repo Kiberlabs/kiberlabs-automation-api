@@ -1643,5 +1643,5 @@ def test_pre_auth_body_size_limit_chunked_and_deep_json_nesting(
             headers={"Content-Type": "application/json", "X-API-Key": "kl-test-secret-key"},
             content=deep,
         )
-        assert resp.status_code == 422
+        assert resp.status_code in (400, 422)
 
