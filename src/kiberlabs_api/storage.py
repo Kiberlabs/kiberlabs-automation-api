@@ -207,19 +207,34 @@ class GatewayStore:
     def _connect(self) -> Iterator[sqlite3.Connection]:
         """Yield this thread's persistent WAL connection (or locked shared :memory: connection)."""
         if self._is_memory:
-            with self._memory_lock:
-                with self._conn() as conn:
-                    yield conn
-            return
-        conn = self._acquire_disk_conn(borrow=True)
+            self._memory_lock.acquire()
+            try:
+                conn = self._conn()
+            except BaseException:
+                self._memory_lock.release()
+                raise
+        else:
+            conn = self._acquire_disk_conn(borrow=True)
         try:
-            with conn:
+            try:
                 yield conn
+                if conn.in_transaction:
+                    conn.commit()
+            except BaseException:
+                try:
+                    if conn.in_transaction:
+                        conn.rollback()
+                except sqlite3.Error:
+                    pass
+                raise
         finally:
-            with self._conns_cond:
-                self._active_borrows -= 1
-                if self._closed and self._active_borrows == 0:
-                    self._conns_cond.notify_all()
+            if self._is_memory:
+                self._memory_lock.release()
+            else:
+                with self._conns_cond:
+                    self._active_borrows -= 1
+                    if self._closed and self._active_borrows == 0:
+                        self._conns_cond.notify_all()
 
     def close(self) -> None:
         """Close all tracked thread-local SQLite connections cleanly after active borrows drain."""
@@ -336,7 +351,7 @@ class GatewayStore:
                 """
                 SELECT
                     c.chunk_id, c.doc_id, c.title, c.section_ref, c.text, c.chunk_hash,
-                    bm25(rag_chunks_fts, 1.0, 2.0, 1.0) AS raw_bm25
+                    bm25(rag_chunks_fts, 0.0, 1.0, 2.0, 1.0) AS raw_bm25
                 FROM rag_chunks_fts
                 JOIN rag_chunks c ON c.chunk_id = rag_chunks_fts.chunk_id
                 WHERE rag_chunks_fts MATCH ?

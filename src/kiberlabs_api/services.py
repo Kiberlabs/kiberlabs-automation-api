@@ -18,7 +18,12 @@ from kiberlabs_api.storage import GatewayStore
 _MAX_SAFE_AMOUNT = 1e12
 _MAX_SECTION_REF_CHARS = 160
 _MAX_RAG_CHUNKS = 500
-_ZERO_WIDTH_RE = re.compile(r"[\u200b-\u200f\u202a-\u202e\u2060\ufeff\u00ad]")
+_ASCII_CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+_INVISIBLE_RE = re.compile(
+    r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f"
+    r"\u00ad\u115f\u1160\u180b-\u180d\u200b-\u200f\u202a-\u202e\u2060\u2800\u3164\ufeff\uffa0"
+    r"\U000e0100-\U000e01ef]"
+)
 _TOKEN_RE = re.compile(r"[a-z0-9]+")
 _LEAD_TRANS = str.maketrans(
     {c: "'" for c in "\u2018\u2019\u201a\u201b\u2032\u02bc"}
@@ -48,12 +53,16 @@ _BUDGET_RE = re.compile(
 
 def _clean_non_empty(value: str, min_len: int, field_name: str) -> str:
     if value.isascii():
-        cleaned = (value.replace("\x00", "") if "\x00" in value else value).strip()
+        cleaned = _ASCII_CTRL_RE.sub("", value).strip()
+        visible_len = len(cleaned)
     else:
         cleaned = "".join(
-            ch for ch in _ZERO_WIDTH_RE.sub("", value.replace("\x00", "")) if unicodedata.category(ch) != "Cf"
+            ch for ch in _INVISIBLE_RE.sub("", value) if unicodedata.category(ch) != "Cf"
         ).strip()
-    if len(cleaned) < min_len:
+        visible_len = len(
+            "".join(ch for ch in cleaned if unicodedata.category(ch) not in ("Mn", "Me")).strip()
+        )
+    if visible_len < min_len:
         raise ValueError(f"{field_name} must contain at least {min_len} non-whitespace characters")
     return cleaned
 
@@ -66,7 +75,11 @@ def _reject_bool(value: object) -> object:
 
 def _extract_budget_eur(text: str) -> float | None:
     """Parse first European/US currency expression (with optional k/M) within 50–250,000 EUR."""
-    norm_text = text if text.isascii() else unicodedata.normalize("NFKC", _ZERO_WIDTH_RE.sub("", text))
+    norm_text = (
+        _ASCII_CTRL_RE.sub("", text)
+        if text.isascii()
+        else unicodedata.normalize("NFKC", _INVISIBLE_RE.sub("", text))
+    )
     for match in _BUDGET_RE.finditer(norm_text):
         if match.group(1) or match.group(2) or match.group(6):
             continue
@@ -92,7 +105,7 @@ def _compile_word_matcher(phrases: tuple[str, ...]) -> re.Pattern[str]:
 
 
 def _normalize_lead_text(text: str) -> str:
-    return text.lower() if text.isascii() else _fold_ascii(text).translate(_LEAD_TRANS)
+    return _ASCII_CTRL_RE.sub("", text).lower() if text.isascii() else _fold_ascii(text).translate(_LEAD_TRANS)
 
 
 _SPAM_PHRASES = (
@@ -176,7 +189,8 @@ _GDPR_OPTOUT_ACTION = (
 _GDPR_OPTOUT_RE = re.compile(
     rf"\b(?:(?:gdpr|rgpd)\b.{{0,30}}\b{_GDPR_OPTOUT_ACTION}"
     rf"|{_GDPR_OPTOUT_ACTION}.{{0,30}}\b(?:gdpr|rgpd)\b"
-    rf"|(?:gdpr|rgpd)\s+(?:removal|deletion)\b)"
+    rf"|(?:gdpr|rgpd)\s+(?:removal|deletion)\b)",
+    re.DOTALL,
 )
 _SERVICE_MATCHERS = tuple((cat, _compile_word_matcher(kws)) for cat, kws in _SERVICE_KEYWORDS.items())
 
@@ -410,7 +424,7 @@ def handle_lead_webhook(req: LeadWebhookRequest, store: GatewayStore) -> dict[st
 
 
 def _fold_unicode(text: str) -> str:
-    nfkd = unicodedata.normalize("NFKD", _ZERO_WIDTH_RE.sub("", text))
+    nfkd = unicodedata.normalize("NFKD", _INVISIBLE_RE.sub("", text))
     return "".join(
         ch for ch in nfkd if not unicodedata.combining(ch) and unicodedata.category(ch) not in ("Cf", "Mn", "Me")
     ).lower()
@@ -424,7 +438,7 @@ def _fold_unicode_cached(text: str) -> str:
 def _fold_ascii(text: str) -> str:
     """Fold Unicode diacritics into lowercase ASCII for accent-insensitive EN/ES matching."""
     if text.isascii():
-        return text.lower()
+        return _ASCII_CTRL_RE.sub("", text).lower()
     if len(text) <= 512:
         return _fold_unicode_cached(text)
     return _fold_unicode(text)

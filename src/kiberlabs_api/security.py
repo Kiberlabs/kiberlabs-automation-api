@@ -174,7 +174,7 @@ def resolve_public_http_ips(url: str) -> tuple[str, ...]:
 
 
 def verify_api_key(candidate: str | None, valid_keys: tuple[str, ...]) -> bool:
-    """Verify an incoming X-API-Key header using constant-time HMAC comparison."""
+    """Verify an incoming X-API-Key header using constant-time SHA-256 digest comparison."""
     if not candidate or not candidate.strip() or not valid_keys:
         return False
     cand_digest = hashlib.sha256(candidate.encode("utf-8")).digest()

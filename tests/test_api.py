@@ -33,8 +33,12 @@ from kiberlabs_api.security import (
 from kiberlabs_api.services import (
     LeadWebhookRequest,
     RagDocumentRequest,
+    RagQueryRequest,
     SieveBatchRequest,
+    _GDPR_OPTOUT_RE,
     _extract_budget_eur,
+    _fold_unicode,
+    _normalize_lead_text,
     classify_lead_service,
     evaluate_sieve_batch,
     index_rag_document,
@@ -1862,5 +1866,200 @@ def test_gdpr_optout_word_boundaries_and_budget_edge_cases(tmp_path: Path) -> No
             body = resp.json()
             assert body["status"] == exp_status, f"Unexpected status for {text!r}: {body}"
             assert body["estimated_budget_eur"] == exp_budget, f"Unexpected budget for {text!r}: {body}"
+
+
+def test_gateway_store_commit_failure_rolls_back_without_poisoning(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # 1. Real C-level SQLite COMMIT failure via DEFERRABLE INITIALLY DEFERRED FK (disk WAL + :memory:)
+    for label, target in (("disk", tmp_path / "commit_fail.db"), ("memory", Path(":memory:"))):
+        with GatewayStore(target) as store:
+            with store._connect() as conn:
+                conn.execute("CREATE TABLE fk_parent (id INTEGER PRIMARY KEY)")
+                conn.execute(
+                    "CREATE TABLE fk_child ("
+                    "id INTEGER PRIMARY KEY, "
+                    "parent_id INTEGER REFERENCES fk_parent(id) DEFERRABLE INITIALLY DEFERRED"
+                    ")"
+                )
+
+            with pytest.raises(sqlite3.IntegrityError):
+                with store._connect() as conn:
+                    conn.execute("INSERT INTO fk_child (id, parent_id) VALUES (1, 999)")
+
+            # Persistent connection must NOT be poisoned with an open transaction
+            assert store._conn().in_transaction is False, f"{label} store left connection in_transaction after COMMIT error"
+
+            # Subsequent BEGIN IMMEDIATE and writes on same thread must succeed
+            assert store.upsert_rag_chunks("AFTER-FAIL", [("AFTER-FAIL::c001", "T", "S", "ok body", "0" * 16)]) == 1
+            assert store.record_webhook_once("web", f"after-{label}", "s1", "NEEDS_BUDGET") is True
+
+            # On disk WAL, another thread must NOT be blocked by a leaked WAL writer lock
+            if label == "disk":
+                with ThreadPoolExecutor(max_workers=1) as pool:
+                    other_ok = pool.submit(
+                        store.record_webhook_once, "web", "other-thread-after-fail", "s2", "NEEDS_BUDGET"
+                    ).result(timeout=5.0)
+                assert other_ok is True
+
+    # 2. Fault-injected OperationalError during COMMIT (disk WAL + :memory:)
+    real_connect = sqlite3.connect
+    for label, target in (("disk_op", tmp_path / "commit_op_fail.db"), ("mem_op", Path(":memory:"))):
+        fail_next_commit = {"armed": False}
+        rollback_calls = {"count": 0}
+
+        class _CommitFaultConn:
+            def __init__(self, inner: sqlite3.Connection) -> None:
+                self._inner = inner
+
+            def commit(self) -> None:
+                if fail_next_commit["armed"]:
+                    fail_next_commit["armed"] = False
+                    raise sqlite3.OperationalError("database is locked")
+                self._inner.commit()
+
+            def rollback(self) -> None:
+                rollback_calls["count"] += 1
+                self._inner.rollback()
+
+            def __enter__(self) -> _CommitFaultConn:
+                self._inner.__enter__()
+                return self
+
+            def __exit__(self, exc_type: object, exc: object, tb: object) -> bool | None:
+                if exc_type is None:
+                    self.commit()
+                else:
+                    self.rollback()
+                return None
+
+            def __getattr__(self, name: str) -> Any:
+                return getattr(self._inner, name)
+
+        monkeypatch.setattr(
+            sqlite3,
+            "connect",
+            lambda *a, **kw: _CommitFaultConn(real_connect(*a, **kw)),  # type: ignore[arg-type]
+        )
+        with GatewayStore(target) as store:
+            fail_next_commit["armed"] = True
+            with pytest.raises(sqlite3.OperationalError, match="locked"):
+                store.record_webhook_once("whatsapp", f"op-{label}", "s1", "HANDOFF_READY")
+            assert rollback_calls["count"] >= 1, f"{label}: rollback() was not invoked after failed COMMIT"
+            assert store._conn().in_transaction is False
+            assert store.upsert_rag_chunks("RECOVERED", [("RECOVERED::c001", "T", "S", "recovered", "1" * 16)]) == 1
+            assert store.record_webhook_once("whatsapp", f"op-{label}", "s1", "HANDOFF_READY") is True
+            if label == "disk_op":
+                with ThreadPoolExecutor(max_workers=1) as pool:
+                    other_ok = pool.submit(
+                        store.record_webhook_once, "whatsapp", "op-other-thread", "s2", "HANDOFF_READY"
+                    ).result(timeout=5.0)
+                assert other_ok is True
+
+
+def test_control_chars_invisible_fillers_multiline_optout_and_redos_timing(tmp_path: Path) -> None:
+    # 1. Reject Mn/Me-only, Cc-only, and Hangul/Braille filler-only payloads in _clean_non_empty
+    invisible_ids = (
+        "\ufe0f\ufe0f",
+        " \ufe0f \ufe0f ",
+        "\u0301\u0301",
+        "\u0489\u0489",
+        "a\ufe0f",
+        "\x01\x02",
+        "\x07\x08",
+        "\x0b\x0c",
+        "\x1f\x7f",
+        "\x80\x9f",
+        "\u115f\u1160",
+        "\u3164\u3164",
+        "\uffa0\uffa0",
+        "\u2800\u2800",
+        "\u180b\u180c",
+        "\U000e0100\U000e0101",
+    )
+    for bad in invisible_ids:
+        with pytest.raises(ValidationError):
+            LeadWebhookRequest(channel="whatsapp", message_id=bad, sender_id="ok-sender", text="hello")
+        with pytest.raises(ValidationError):
+            LeadWebhookRequest(channel="whatsapp", message_id="ok-msg", sender_id=bad, text="hello")
+        with pytest.raises(ValidationError):
+            RagQueryRequest(query=bad)
+    for bad_text in ("\ufe0f\ufe0f", "\x01\x02", "\u3164", "\u2800", "\u115f", "\uffa0", "\u180b"):
+        with pytest.raises(ValidationError):
+            LeadWebhookRequest(channel="whatsapp", message_id="ok-msg", sender_id="ok-sender", text=bad_text)
+
+    # 2. Direct normalization / folding / classification strip Cc + fillers
+    assert _normalize_lead_text("unsub\x01\x07\x0b\x0c\x1f\x7fscribe") == "unsubscribe"
+    assert _normalize_lead_text("unsub\x80\x85\x9f\u115f\u1160\u3164\uffa0\u2800\u180b\U000e0100scribe") == "unsubscribe"
+    assert _fold_unicode("borra\x01\x85\u115f\u1160\u3164\uffa0\u2800\u180b\U000e0100") == "borra"
+    assert classify_lead_service("scrap\x01ing de precios") == "web_scraping"
+    assert classify_lead_service("work\u3164flow automatizado") == "b2b_automation"
+
+    # 3. Webhook end-to-end: Cc, fillers, and multi-line GDPR/RGPD opt-outs + benign multi-line check
+    cases = [
+        ("unsub\x01scribe me 500 EUR", "COMPLAINT_OPTOUT", None),
+        ("delete\x07 my data 500 EUR", "COMPLAINT_OPTOUT", None),
+        ("unsub\x0bscribe 500 EUR", "COMPLAINT_OPTOUT", None),
+        ("unsub\x7fscribe 500 EUR", "COMPLAINT_OPTOUT", None),
+        ("unsub\x85scribe 500 EUR", "COMPLAINT_OPTOUT", None),
+        ("unsub\x9fscribe 500 EUR", "COMPLAINT_OPTOUT", None),
+        ("unsub\u115fscribe 500 EUR", "COMPLAINT_OPTOUT", None),
+        ("unsub\u1160scribe 500 EUR", "COMPLAINT_OPTOUT", None),
+        ("unsub\u3164scribe 500 EUR", "COMPLAINT_OPTOUT", None),
+        ("unsub\uffa0scribe 500 EUR", "COMPLAINT_OPTOUT", None),
+        ("unsub\u2800scribe 500 EUR", "COMPLAINT_OPTOUT", None),
+        ("unsub\u180bscribe 500 EUR", "COMPLAINT_OPTOUT", None),
+        ("crypto\x02 airdrop", "SPAM_BLOCKED", None),
+        ("crypto\u3164 airdrop", "SPAM_BLOCKED", None),
+        ("crypto\u2800 airdrop", "SPAM_BLOCKED", None),
+        ("GDPR\nerasure 500 EUR", "COMPLAINT_OPTOUT", None),
+        ("RGPD:\nSolicito baja", "COMPLAINT_OPTOUT", None),
+        ("GDPR\r\nopt-out 1500 EUR", "COMPLAINT_OPTOUT", None),
+        ("Solicito baja\npor RGPD presupuesto 900 EUR", "COMPLAINT_OPTOUT", None),
+        ("Are you GDPR\ncompliant? Budget 1500 EUR", "HANDOFF_READY", 1500.0),
+    ]
+    with _build_client(tmp_path, rpm=200) as client:
+        headers = {"X-API-Key": "kl-test-secret-key"}
+        for idx, (text, exp_status, exp_budget) in enumerate(cases):
+            resp = client.post(
+                "/v1/leads/webhook",
+                headers=headers,
+                json={"channel": "whatsapp", "message_id": f"cc-ml-{idx}", "sender_id": "s1", "text": text},
+            )
+            assert resp.status_code == 200
+            body = resp.json()
+            assert body["status"] == exp_status, f"Unexpected status for {text!r}: {body}"
+            assert body["estimated_budget_eur"] == exp_budget
+
+    # 4. ReDoS timing guard (<0.15s) for _GDPR_OPTOUT_RE (re.DOTALL) and normalization on 2000-char adversarial text
+    adversarial_inputs = (
+        ("gdpr\n" + "x " * 14) * 55,
+        ("borra" + "a" * 30 + "\n") * 50,
+        ("delete all " + "z" * 20 + "\n") * 50,
+        ("rgpd:\n" + "\x01\u3164\u2800" * 10 + "info ") * 40,
+    )
+    t0 = time.perf_counter()
+    for payload in adversarial_inputs:
+        norm = _normalize_lead_text(payload[:2000])
+        _GDPR_OPTOUT_RE.search(norm)
+    elapsed = time.perf_counter() - t0
+    assert elapsed < 0.15, f"Regex / normalization took too long: {elapsed:.4f}s"
+
+
+def test_rag_fts_bm25_weights_prioritize_section_ref_over_title() -> None:
+    with GatewayStore(":memory:") as store:
+        store.upsert_rag_chunks(
+            "DOC-TITLE",
+            [("DOC-TITLE::c001", "zephyrium alpha", "beta gamma", "delta epsilon zeta eta", "a" * 16)],
+        )
+        store.upsert_rag_chunks(
+            "DOC-SEC",
+            [("DOC-SEC::c001", "beta gamma", "zephyrium alpha", "delta epsilon zeta eta", "b" * 16)],
+        )
+        rows = store.search_rag_fts('"zephyrium"', top_k=2)
+        assert len(rows) == 2
+        assert rows[0]["doc_id"] == "DOC-SEC"
+        assert float(rows[0]["raw_bm25"]) < float(rows[1]["raw_bm25"])
+
 
 
