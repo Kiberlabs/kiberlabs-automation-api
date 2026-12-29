@@ -115,11 +115,13 @@ class _AuditASGIMiddleware:
                 resp = JSONResponse(status_code=413, content={"detail": "Request body too large"})
                 await resp(scope, receive, send_with_rid)
         finally:
-            elapsed_ms = (time.perf_counter() - start) * 1000.0
-            try:
-                await asyncio.to_thread(self.store.log_request, req_id, method, path, status_code, elapsed_ms)
-            except Exception as exc:
-                logger.warning("Failed to persist audit log for %s %s: %s", method, path, exc)
+            if path != "/health":
+                elapsed_ms = (time.perf_counter() - start) * 1000.0
+                logged_path = path[:256]
+                try:
+                    await asyncio.to_thread(self.store.log_request, req_id, method, logged_path, status_code, elapsed_ms)
+                except Exception as exc:
+                    logger.warning("Failed to persist audit log for %s %s: %s", method, logged_path, exc)
 
 
 def create_app(settings: GatewaySettings | None = None) -> FastAPI:

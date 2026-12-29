@@ -60,8 +60,33 @@ CREATE VIRTUAL TABLE IF NOT EXISTS rag_chunks_fts USING fts5(
 """
 
 
-def _close_tracked_conns(conns: set[sqlite3.Connection], lock: threading.Lock) -> None:
-    """Close all tracked SQLite connections cleanly (used by close() and weakref.finalize)."""
+class _ConnHolder:
+    """Thread-local wrapper whose collection closes the underlying SQLite connection on thread exit."""
+
+    __slots__ = ("conn", "__weakref__")
+
+    def __init__(self, conn: sqlite3.Connection) -> None:
+        self.conn = conn
+
+
+def _close_single_conn(
+    conn: sqlite3.Connection,
+    conns: set[sqlite3.Connection],
+    lock: threading.RLock,
+) -> None:
+    """Close and untrack one SQLite connection when its owning worker thread exits."""
+    with lock:
+        if conn not in conns:
+            return
+        conns.discard(conn)
+        try:
+            conn.close()
+        except sqlite3.Error:
+            pass
+
+
+def _close_tracked_conns(conns: set[sqlite3.Connection], lock: threading.RLock) -> None:
+    """Close all tracked SQLite connections cleanly (used by weakref.finalize)."""
     with lock:
         to_close = list(conns)
         conns.clear()
@@ -82,10 +107,12 @@ class GatewayStore:
         if not self._is_memory:
             self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._local = threading.local()
-        self._conns_lock = threading.Lock()
+        self._conns_lock = threading.RLock()
+        self._conns_cond = threading.Condition(self._conns_lock)
         self._memory_lock = threading.RLock()
         self._memory_conn: sqlite3.Connection | None = None
         self._conns: set[sqlite3.Connection] = set()
+        self._active_borrows = 0
         self._closed = False
         self._finalizer = weakref.finalize(self, _close_tracked_conns, self._conns, self._conns_lock)
 
@@ -95,7 +122,7 @@ class GatewayStore:
             if self._is_memory:
                 self._memory_conn = conn
             else:
-                self._local.conn = conn
+                self._bind_thread_conn(conn)
 
     def _open_connection(self, init_schema: bool = False) -> sqlite3.Connection:
         """Open a SQLite connection configured for concurrent WAL readers/writers."""
@@ -133,24 +160,48 @@ class GatewayStore:
                 raise
         raise sqlite3.OperationalError("database is locked")
 
+    def _bind_thread_conn(self, conn: sqlite3.Connection) -> None:
+        """Bind a disk connection to the current thread with automatic close on thread exit."""
+        holder = _ConnHolder(conn)
+        weakref.finalize(holder, _close_single_conn, conn, self._conns, self._conns_lock)
+        self._local.holder = holder
+
+    def _acquire_disk_conn(self, *, borrow: bool) -> sqlite3.Connection:
+        with self._conns_lock:
+            if self._closed:
+                raise sqlite3.ProgrammingError("Cannot operate on a closed GatewayStore.")
+            holder = getattr(self._local, "holder", None)
+            if holder is not None and holder.conn in self._conns:
+                if borrow:
+                    self._active_borrows += 1
+                return holder.conn
+        new_conn = self._open_connection()
+        with self._conns_lock:
+            if self._closed:
+                closed = True
+            else:
+                self._conns.add(new_conn)
+                self._bind_thread_conn(new_conn)
+                if borrow:
+                    self._active_borrows += 1
+                closed = False
+        if closed:
+            try:
+                new_conn.close()
+            except sqlite3.Error:
+                pass
+            raise sqlite3.ProgrammingError("Cannot operate on a closed GatewayStore.")
+        return new_conn
+
     def _conn(self) -> sqlite3.Connection:
         """Return this thread's persistent WAL connection (or shared :memory: connection)."""
-        if self._closed:
-            raise sqlite3.ProgrammingError("Cannot operate on a closed GatewayStore.")
         if self._is_memory:
-            assert self._memory_conn is not None
-            return self._memory_conn
-        conn = getattr(self._local, "conn", None)
-        if conn is None:
-            new_conn = self._open_connection()
-            with self._conns_lock:
-                if self._closed:
-                    new_conn.close()
-                    raise sqlite3.ProgrammingError("Cannot operate on a closed GatewayStore.")
-                self._conns.add(new_conn)
-                self._local.conn = new_conn
-            conn = new_conn
-        return conn
+            with self._memory_lock:
+                with self._conns_lock:
+                    if self._closed or self._memory_conn is None:
+                        raise sqlite3.ProgrammingError("Cannot operate on a closed GatewayStore.")
+                    return self._memory_conn
+        return self._acquire_disk_conn(borrow=False)
 
     @contextmanager
     def _connect(self) -> Iterator[sqlite3.Connection]:
@@ -160,17 +211,33 @@ class GatewayStore:
                 with self._conn() as conn:
                     yield conn
             return
-        with self._conn() as conn:
-            yield conn
+        conn = self._acquire_disk_conn(borrow=True)
+        try:
+            with conn:
+                yield conn
+        finally:
+            with self._conns_cond:
+                self._active_borrows -= 1
+                if self._closed and self._active_borrows == 0:
+                    self._conns_cond.notify_all()
 
     def close(self) -> None:
-        """Close all tracked thread-local SQLite connections cleanly."""
-        with self._conns_lock:
-            self._closed = True
-            self._memory_conn = None
-        _close_tracked_conns(self._conns, self._conns_lock)
-        self._local = threading.local()
-        self._finalizer.detach()
+        """Close all tracked thread-local SQLite connections cleanly after active borrows drain."""
+        with self._memory_lock:
+            with self._conns_cond:
+                self._closed = True
+                self._memory_conn = None
+                while self._active_borrows > 0:
+                    self._conns_cond.wait()
+                to_close = list(self._conns)
+                self._conns.clear()
+            self._local = threading.local()
+            for conn in to_close:
+                try:
+                    conn.close()
+                except sqlite3.Error:
+                    pass
+            self._finalizer.detach()
 
     def __enter__(self) -> GatewayStore:
         return self

@@ -31,9 +31,17 @@ _HEADING_RE = re.compile(
     r"^(?:#{1,3}\s+|(?:Article|Art[ií]culo|Section|Secci[oó]n|Clause)\s+[0-9]+(?:\.[0-9]+)*)",
     re.IGNORECASE,
 )
-_AMT = r"([1-9]\d{0,2}(?:[.,]\d{3})+|\d{1,6})([.,]\d{1,3}(?=[kKmM])|[.,]\d{1,2})?([kKmM])?(?!\d|[.,]\d)"
+_AMT = (
+    r"([1-9]\d{0,2}(?:(?:\.\d{3})+|(?:,\d{3})+|(?: \d{3})+)(?![kKmM])|\d{1,6})"
+    r"([.,]\d{1,3}(?=[kKmM])|[.,]\d{1,2})?"
+    r"([kKmM])?"
+    r"(?!\d|[.,]\d)"
+)
 _BUDGET_RE = re.compile(
-    rf"(?:(?<![A-Za-zÀ-ÿ\d.,])[€$]\s*{_AMT}(?![A-Za-zÀ-ÿ])|(?<![A-Za-zÀ-ÿ\d.,]){_AMT}\s*(?:(?:€|\$)(?![A-Za-zÀ-ÿ\d])|(?:eur|euros?|usd)\b(?![A-Za-zÀ-ÿ])))",
+    rf"(?:"
+    rf"(?<![A-Za-zÀ-ÿ\d.,\-\u2212])([-\u2212])?[€$]\s*([-\u2212])?{_AMT}(?![A-Za-zÀ-ÿ])"
+    rf"|(?<![A-Za-zÀ-ÿ\d.,\-\u2212])([-\u2212])?{_AMT}\s*(?:(?:€|\$)(?![A-Za-zÀ-ÿ\d])|(?:eur|euros?|usd)\b(?![A-Za-zÀ-ÿ]))"
+    rf")",
     re.IGNORECASE,
 )
 
@@ -60,10 +68,12 @@ def _extract_budget_eur(text: str) -> float | None:
     """Parse first European/US currency expression (with optional k/M) within 50–250,000 EUR."""
     norm_text = text if text.isascii() else unicodedata.normalize("NFKC", _ZERO_WIDTH_RE.sub("", text))
     for match in _BUDGET_RE.finditer(norm_text):
-        int_part = match.group(1) or match.group(4) or ""
-        dec_part = match.group(2) or match.group(5) or ""
-        suffix = (match.group(3) or match.group(6) or "").lower()
-        raw = int_part.replace(".", "").replace(",", "")
+        if match.group(1) or match.group(2) or match.group(6):
+            continue
+        int_part = match.group(3) or match.group(7) or ""
+        dec_part = match.group(4) or match.group(8) or ""
+        suffix = (match.group(5) or match.group(9) or "").lower()
+        raw = int_part.replace(".", "").replace(",", "").replace(" ", "")
         if dec_part:
             raw = f"{raw}.{dec_part[1:]}"
         value = float(raw)
@@ -159,9 +169,9 @@ _SPAM_RE = _compile_word_matcher(_SPAM_PHRASES)
 _OPTOUT_RE = _compile_word_matcher(_COMPLAINT_OPTOUT_PATTERNS)
 _GDPR_OPTOUT_ACTION = (
     r"(?:(?:delete|erase|remove|borra\w*|elimina\w*|suprim\w*)\s+"
-    r"(?:all\s+|todos\s+)?(?:my|our|mis|nuestros)\b"
-    r"|baja|opt[- ]?out|erasure|complaint|reclamacion|denuncia\w*"
-    r"|report\s+(?:you|this|it|to)\b|aepd|ico)"
+    r"(?:all\s+|todos\s+)?(?:my|our|mis|nuestros)"
+    r"|baja|opt[- ]?out|erasure|complaints?|reclamacion(?:es)?|denuncia\w*"
+    r"|report\s+(?:you|this|it|to)|aepd|ico)\b"
 )
 _GDPR_OPTOUT_RE = re.compile(
     rf"\b(?:(?:gdpr|rgpd)\b.{{0,30}}\b{_GDPR_OPTOUT_ACTION}"

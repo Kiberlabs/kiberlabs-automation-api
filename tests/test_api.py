@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
+import gc
 import importlib
 import json
 import random
@@ -1644,4 +1645,222 @@ def test_pre_auth_body_size_limit_chunked_and_deep_json_nesting(
             content=deep,
         )
         assert resp.status_code in (400, 422)
+
+
+def test_gateway_store_releases_connections_from_dead_worker_threads(tmp_path: Path) -> None:
+    store = GatewayStore(tmp_path / "churn.db")
+    try:
+        initial_count = len(store._conns)
+        assert initial_count == 1
+        worker_conns: list[sqlite3.Connection] = []
+        worker_errors: list[BaseException] = []
+        conns_guard = threading.Lock()
+
+        def short_lived_worker(idx: int) -> None:
+            try:
+                assert store.record_webhook_once("web", f"churn-{idx}", f"sender-{idx}", "NEEDS_BUDGET") is True
+                conn = store._conn()
+                with conns_guard:
+                    worker_conns.append(conn)
+            except BaseException as exc:  # pragma: no cover
+                worker_errors.append(exc)
+
+        threads = [threading.Thread(target=short_lived_worker, args=(i,)) for i in range(12)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=10.0)
+            assert not t.is_alive()
+        threads.clear()
+        assert worker_errors == []
+        assert len(worker_conns) == 12
+
+        gc.collect()
+        gc.collect()
+
+        assert len(store._conns) == initial_count
+        for conn in worker_conns:
+            with pytest.raises(sqlite3.ProgrammingError):
+                conn.execute("SELECT 1")
+
+        # Main thread connection remains healthy after worker cleanup
+        assert store.journal_mode() == "wal"
+    finally:
+        store.close()
+    assert len(store._conns) == 0
+
+
+def test_gateway_store_cross_thread_close_drains_active_ops_disk_and_memory(tmp_path: Path) -> None:
+    # 1. :memory: shutdown race — close() must wait for active _connect() borrow and never raise AssertionError
+    mem_store = GatewayStore(":memory:")
+    mem_entered = threading.Event()
+    mem_release = threading.Event()
+    mem_worker_errors: list[BaseException] = []
+    mem_row_count: list[int] = []
+
+    def mem_worker() -> None:
+        try:
+            with mem_store._connect() as conn:
+                conn.execute(
+                    "INSERT INTO api_audit_log (request_id, method, path, status_code, latency_ms, created_at) "
+                    "VALUES ('r1', 'GET', '/v1/test', 200, 1.0, '2026-01-01T00:00:00Z')"
+                )
+                mem_entered.set()
+                assert mem_release.wait(timeout=5.0)
+                cnt = conn.execute("SELECT COUNT(*) FROM api_audit_log").fetchone()[0]
+                mem_row_count.append(cnt)
+        except BaseException as exc:  # pragma: no cover
+            mem_worker_errors.append(exc)
+
+    t_mem = threading.Thread(target=mem_worker)
+    t_mem.start()
+    assert mem_entered.wait(timeout=5.0)
+
+    t_mem_close = threading.Thread(target=mem_store.close)
+    t_mem_close.start()
+    time.sleep(0.05)
+    assert t_mem_close.is_alive(), "close() must block until active :memory: transaction finishes"
+
+    mem_release.set()
+    t_mem.join(timeout=5.0)
+    t_mem_close.join(timeout=5.0)
+    assert not t_mem.is_alive() and not t_mem_close.is_alive()
+    assert mem_worker_errors == []
+    assert mem_row_count == [1]
+    with pytest.raises(sqlite3.ProgrammingError):
+        mem_store._conn()
+    with pytest.raises(sqlite3.ProgrammingError):
+        mem_store.recent_audit()
+
+    # 2. Disk WAL shutdown race — close() must wait for active disk borrows and reject new callers immediately
+    disk_store = GatewayStore(tmp_path / "drain.db")
+    disk_entered = threading.Event()
+    disk_release = threading.Event()
+    disk_worker_errors: list[BaseException] = []
+    disk_row_count: list[int] = []
+
+    def disk_worker() -> None:
+        try:
+            with disk_store._connect() as conn:
+                conn.execute(
+                    "INSERT INTO api_audit_log (request_id, method, path, status_code, latency_ms, created_at) "
+                    "VALUES ('d1', 'GET', '/v1/drain', 200, 1.0, '2026-01-01T00:00:00Z')"
+                )
+                disk_entered.set()
+                assert disk_release.wait(timeout=5.0)
+                cnt = conn.execute("SELECT COUNT(*) FROM api_audit_log").fetchone()[0]
+                disk_row_count.append(cnt)
+        except BaseException as exc:  # pragma: no cover
+            disk_worker_errors.append(exc)
+
+    t_disk = threading.Thread(target=disk_worker)
+    t_disk.start()
+    assert disk_entered.wait(timeout=5.0)
+
+    t_disk_close = threading.Thread(target=disk_store.close)
+    t_disk_close.start()
+    time.sleep(0.05)
+    assert t_disk_close.is_alive(), "close() must wait until active disk borrow finishes"
+    with pytest.raises(sqlite3.ProgrammingError):
+        disk_store.recent_audit()
+
+    disk_release.set()
+    t_disk.join(timeout=5.0)
+    t_disk_close.join(timeout=5.0)
+    assert not t_disk.is_alive() and not t_disk_close.is_alive()
+    assert disk_worker_errors == []
+    assert disk_row_count == [1]
+    assert len(disk_store._conns) == 0
+
+
+def test_audit_middleware_skips_health_and_truncates_long_paths(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with _build_client(tmp_path) as client:
+        store = client.app.state.store  # type: ignore[attr-defined]
+        for _ in range(3):
+            r = client.get("/health")
+            assert r.status_code == 200
+            assert "X-Request-ID" in r.headers
+
+        assert store.recent_audit(limit=20) == []
+
+        long_path = "/v1/unknown/" + "x" * 400
+        r_long = client.get(long_path)
+        assert r_long.status_code == 404
+
+        items = store.recent_audit(limit=20)
+        assert len(items) == 1
+        assert items[0]["path"] == long_path[:256]
+        assert len(str(items[0]["path"])) == 256
+        assert all(item["path"] != "/health" for item in items)
+
+        # Audit DB error on an audited route must still not crash the HTTP response
+        monkeypatch.setattr(
+            store,
+            "log_request",
+            lambda *a, **kw: (_ for _ in ()).throw(sqlite3.OperationalError("database is locked")),
+        )
+        r_err = client.get("/v1/audit/recent", headers={"X-API-Key": "kl-test-secret-key"})
+        assert r_err.status_code == 200
+        assert "X-Request-ID" in r_err.headers
+
+
+def test_gdpr_optout_word_boundaries_and_budget_edge_cases(tmp_path: Path) -> None:
+    # Budget parser unit regressions
+    for neg in (
+        "-500 EUR",
+        "-500€",
+        "-$500",
+        "-€500",
+        "$-500",
+        "€-500",
+        "-15 500 EUR",
+        "-1.250k EUR",
+        "\u2212500 EUR",
+    ):
+        assert _extract_budget_eur(neg) is None, f"Negative amount should be rejected: {neg!r}"
+
+    assert _extract_budget_eur("Descuento -500 EUR, presupuesto neto 1 500 EUR") == 1500.0
+    assert _extract_budget_eur("Proyecto bot - 500 EUR") == 500.0
+    assert _extract_budget_eur("15 500 EUR") == 15500.0
+    assert _extract_budget_eur("15 500€") == 15500.0
+    assert _extract_budget_eur("€15 500") == 15500.0
+    assert _extract_budget_eur("$15 500") == 15500.0
+    assert _extract_budget_eur("15 500,50 EUR") == 15500.5
+    assert _extract_budget_eur("15\u00a0500 EUR") == 15500.0
+    assert _extract_budget_eur("1 000 000 EUR") is None
+    assert _extract_budget_eur("1.250k EUR") == 1250.0
+    assert _extract_budget_eur("$1.250k") == 1250.0
+    assert _extract_budget_eur("€1,250k") == 1250.0
+    assert _extract_budget_eur("€2.500k") == 2500.0
+    assert _extract_budget_eur("1.250 EUR") == 1250.0
+
+    # End-to-end webhook regressions for GDPR/RGPD word boundaries & budget parsing
+    with _build_client(tmp_path) as client:
+        headers = {"X-API-Key": "kl-test-secret-key"}
+        cases = [
+            ("Queremos bajar costes con RGPD", "NEEDS_BUDGET", None),
+            ("Queremos bajar costes con RGPD presupuesto 15 500 EUR", "HANDOFF_READY", 15500.0),
+            ("GDPR compliant icon generator", "NEEDS_BUDGET", None),
+            ("GDPR compliant icon generator budget 1.250k EUR", "HANDOFF_READY", 1250.0),
+            ("Necesitamos rebajas automatizadas RGPD", "NEEDS_BUDGET", None),
+            ("Descuento -500 EUR sin confirmar", "NEEDS_BUDGET", None),
+            ("Solicito baja RGPD", "COMPLAINT_OPTOUT", None),
+            ("Report you to ICO GDPR", "COMPLAINT_OPTOUT", None),
+            ("GDPR opt-out", "COMPLAINT_OPTOUT", None),
+            ("RGPD erasure", "COMPLAINT_OPTOUT", None),
+            ("Denuncia AEPD RGPD", "COMPLAINT_OPTOUT", None),
+        ]
+        for idx, (text, exp_status, exp_budget) in enumerate(cases):
+            resp = client.post(
+                "/v1/leads/webhook",
+                headers=headers,
+                json={"channel": "web", "message_id": f"shield-v3-{idx}", "sender_id": "s1", "text": text},
+            )
+            assert resp.status_code == 200
+            body = resp.json()
+            assert body["status"] == exp_status, f"Unexpected status for {text!r}: {body}"
+            assert body["estimated_budget_eur"] == exp_budget, f"Unexpected budget for {text!r}: {body}"
+
 
